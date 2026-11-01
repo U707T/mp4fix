@@ -17,3 +17,5 @@ android/key.properties
 # 其他
 *.log
 .DS_Store
+.icon_backup_v296/
+__pycache__/

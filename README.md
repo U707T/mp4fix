@@ -143,6 +143,31 @@ dart run tool/dav_dev_server.dart /tmp/videos 8080
 2. push 到 `main` → CI 自动：`test`（analyze + 207 项测试）→ `build-android`（debug + 3 个 release APK）→
    若 `vX.Y.Z` 尚无 tag，则**自动创建 Release 并上传 4 个 APK**（版本号带 `-rc` 后缀会标记为 prerelease）。
 
+## 本版要点（v2.9.7 · 图标重绘：Claude 美学，色调不变）
+
+### 🎨 图标：同一套颜色，换一种画法
+
+旧标记把三件事挤在 41% 的方寸里 —— 断开的视频框、合拢箭头、音轨波形，
+缩到桌面尺寸就成了「一坨白」。这次只动画法，**色值一个字节没改**：
+
+- **底板**：仍是 `#162453 → #2F5CEF` 的竖向线性渐变，满幅铺满；
+- **标记**：白色**开口方框**（一道竖缝）+ 框内一枚青色四角星芒（`#7AECFF`）；
+- **笔触**：单一线宽一笔到底，笔宽 36/512（≈7%，旧版实测 9.7%）；圆角半径取
+  框边长的 27%，比旧版 22% 更松弛；
+- **留白**：去掉箭头与波形，框内只剩一个强调点 —— 48dp 下仍能看清是「框 + 星」。
+
+形态语言对齐 `MetaRikka-icon-claude` 那套：单线、大留白、少而准的重笔、有机圆角。
+
+### 🔧 母版改为参数化出图
+
+- 新增 `tool/make_icon_masters.py`：从 SVG 参数化渲染 `tool/icon_mark_432.png` /
+  `tool/icon_plate_432.png`，同时留下 `tool/icon_mark.svg` / `tool/icon_plate.svg` 矢量源。
+  配色、笔宽、开口、圆角、星芒半径全是脚本顶部的常量，不再靠手工修图。
+- 改动顺序固定为 `make_icon_masters.py` → `generate_app_icons.py` → `check_icons.py`，
+  避免 SVG 与 PNG 脱节（v2.9.5 那次事故就是素材与生成器不同步）。
+- 41% 口径与 CI 校验不变：`check_icons.py` 实测各密度 40.7%–41.7%，
+  形状 IoU 1.00，底板差 ≤0.1，逐密度通过。
+
 ## 本版要点（v2.9.2 · WebDAV 保存到本地修复）
 
 - **修复「保存到本地」不生效**：模式统一存进 `AppController`，页面按钮、修复全部、

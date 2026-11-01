@@ -4,6 +4,9 @@
 放进 CI 的 test job 里跑。防的是 2026-11-01 那次事故：
 v2.7.0 换了 res 里的 PNG 却没同步生成器素材，v2.9.5 首版照着旧插画重跑，
 把图标退回两代之前（层叠卡片插画），而且 CI 全绿 —— 因为没人量过。
+
+v2.9.7 起母版由 `tool/make_icon_masters.py` 参数化出图（SVG → PNG），
+这里的 IoU 校验因此还兼着「res 没跟着重跑」的报警作用。
 """
 import os, sys
 import numpy as np

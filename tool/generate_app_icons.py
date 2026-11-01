@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """生成 mp4fix 的全套应用图标（Android 自适应 + 传统 + Windows .ico）。
 
-**母版**（两个文件，都是 2.9.4 / v2.7.0 重绘版的权威来源）
-------------------------------------------------------------
+**母版**（两个文件，权威来源；由 `tool/make_icon_masters.py` 出图）
+------------------------------------------------------------------
   tool/icon_plate_432.png  底板：深蓝→品牌蓝线性渐变，432×432（108dp@xxxhdpi）
-  tool/icon_mark_432.png   标记：白色「断开的视频框」+ 青色「合拢箭头」+ 音轨波形，
-                           已裁到 alpha bbox，透明底
+  tool/icon_mark_432.png   标记：白色「开口视频框」+ 青色四角星芒（v2.9.7 重绘，
+                           Claude 美学的单线大留白画法），已裁到 alpha bbox，透明底
 
 ⚠️ 不要再从 `icon_source.png` 之类的插画重绘。v2.7.0 换图标时只改了 res 里的
    PNG，没同步生成器，历史上遗留的 `icon_source.png` 还是 v2.6 之前那版层叠卡片 ——
    照着它重跑生成器会把图标退回两代之前。母版就是上面这两张。
+
+⚠️ 母版别再手工修图：`tool/make_icon_masters.py` 是从 SVG 参数化出图的（配色、
+   笔宽、开口、圆角都是常量），改动一律改那个脚本再重跑，否则 SVG 与 PNG 会脱节。
 
 缩放口径（2026-11-01 与 MetaRikka 统一的 41%）
 --------------------------------------------
@@ -163,7 +166,8 @@ def build(root: str, report_only: bool) -> None:
 
 def write_preview(root: str, plate: Image.Image, mark: Image.Image) -> None:
     S = 220
-    sheet = Image.new("RGB", (8 * (S + 12) + 12, S + 24), (245, 245, 248))
+    # 5 档传统图标 + 2 档自适应（方形 / 圆形）＝ 7 格；以前写死 8 格，右侧多出一条空白
+    sheet = Image.new("RGB", (7 * (S + 12) + 12, S + 24), (245, 245, 248))
     x = 12
     for px in (48, 72, 96, 144, 192):
         ic = legacy_icon(plate, mark, px)
