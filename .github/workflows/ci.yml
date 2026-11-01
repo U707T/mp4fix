@@ -29,9 +29,16 @@ jobs:
           cache: true
       - name: Get dependencies
         run: flutter pub get
+      # 图标回归：res 里的 PNG 必须和 tool/ 母版对得上，比例 41%。
+      # 防的是 v2.9.5 首版那次事故 —— 生成器素材还是 v2.6 的旧插画，
+      # 重跑一遍就把图标退回两代之前，而 CI 全绿（没人量过像素）。
+      - name: Check launcher icons against masters
+        run: |
+          python3 -m pip install --quiet pillow numpy
+          python3 tool/check_icons.py
       - name: Analyze
         run: dart analyze
-      - name: Test (engine + WebDAV end-to-end + 分片 MP4 + 记录 / 命名规则 / 白屏回归 / 双阈值 / 尾部时长差 / 覆盖安全 / 残留恢复 + 并行流水线, 207 项)
+      - name: Test (engine + WebDAV end-to-end + 分片 MP4 + 记录 / 命名规则 / 白屏回归 / 双阈值 / 尾部时长差 / 覆盖安全 / 残留恢复 + 并行流水线, 210 项)
         run: flutter test
 
   # ---------------------------------------------------------------- Android
