@@ -151,6 +151,13 @@ class Mp4Repair {
     }
     if (_mvhdRaw == null) throw RepairException('moov 缺少 mvhd');
     if (trackBoxes.isEmpty) throw RepairException('文件中没有媒体轨道');
+    // 加密（DRM）文件：本工具不解密，硬修只会产出不可播放的产物（且丢 pssh）。
+    // 必须在这里就拒绝 —— 否则用户会拿到一个"修复成功"但打不开的文件。
+    for (final trak in trackBoxes) {
+      if (_hasEncryptedSampleDescription(trak)) {
+        throw RepairException('该文件含加密（DRM）轨道，本工具不解密、也不会修改它');
+      }
+    }
 
     final List<_Track> tracks;
     if (moofs.isNotEmpty || hasMvex) {
@@ -341,6 +348,46 @@ class Mp4Repair {
 
     _parseStbl(t, stbl);
     return t;
+  }
+
+  // ---------------------------------------------------------------- 加密检测
+
+  /// trak 的 stbl/stsd 里是否是加密样本描述（`encv` / `enca`，或带 `sinf`/`schm`）。
+  ///
+  /// 只做特征匹配：完整解析 stsd 条目结构成本高，而这里只需要"是不是加密轨"。
+  bool _hasEncryptedSampleDescription(Box trak) {
+    try {
+      final trakChildren = readBoxes(_input, trak.payloadStart, trak.end);
+      final mdia = _firstOf(trakChildren, 'mdia');
+      if (mdia == null) return false;
+      final mdiaChildren = readBoxes(_input, mdia.payloadStart, mdia.end);
+      final minf = _firstOf(mdiaChildren, 'minf');
+      if (minf == null) return false;
+      final minfChildren = readBoxes(_input, minf.payloadStart, minf.end);
+      final stbl = _firstOf(minfChildren, 'stbl');
+      if (stbl == null) return false;
+      final stblChildren = readBoxes(_input, stbl.payloadStart, stbl.end);
+      final stsd = _firstOf(stblChildren, 'stsd');
+      if (stsd == null) return false;
+      final raw = readBytes(_input, stsd.start, stsd.size);
+      if (raw.length < 16) return false;
+      final count = u32(raw, 12);
+      var pos = 16;
+      for (var i = 0; i < count && pos + 8 <= raw.length; i++) {
+        final entrySize = u32(raw, pos);
+        if (entrySize < 8 || pos + entrySize > raw.length) break;
+        final format = String.fromCharCodes(raw, pos + 4, pos + 8);
+        if (format == 'encv' || format == 'enca') return true;
+        final printable = String.fromCharCodes(
+          raw.sublist(pos, pos + entrySize).where((c) => c >= 0x20 && c < 0x7f),
+        );
+        if (printable.contains('sinf') || printable.contains('schm')) return true;
+        pos += entrySize;
+      }
+    } catch (_) {
+      // 结构异常交给后续解析报错，这里不额外抛
+    }
+    return false;
   }
 
   // ---------------------------------------------------------------- 分片 MP4

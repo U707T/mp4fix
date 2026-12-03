@@ -323,27 +323,86 @@ class AppController extends ChangeNotifier {
   // ---------------------------------------------------------------- 残留恢复
 
   /// 扫描输入文件夹，找出「只剩 `.mp4fix-bak`」的残留（v2.7.0 及以前的事故现场）。
+  ///
+  /// Android 走 SAF；桌面直接用本地目录扫描 —— 旧实现非 Android 直接返回空数组，
+  /// 于是桌面端明明有 `.mp4fix-bak` 残留，界面却提示「没有发现需要恢复的残留文件」。
   Future<List<BackupLeftover>> findBackupLeftovers() async {
-    if (!AndroidPlatform.isSupported) return const [];
-    final tree = settings.scanInputTreeUri;
-    if (tree == null || tree.isEmpty) {
-      throw StateError('请先在「文件夹」页选择要检查的文件夹');
+    if (AndroidPlatform.isSupported) {
+      final tree = settings.scanInputTreeUri;
+      if (tree == null || tree.isEmpty) {
+        throw StateError('请先在「文件夹」页选择要检查的文件夹');
+      }
+      return AndroidPlatform.listBackupLeftovers(tree);
     }
-    return AndroidPlatform.listBackupLeftovers(tree);
+    return _scanLocalBackupLeftovers();
+  }
+
+  /// 桌面端：扫描「最近保存过的目录」+ 上次修复涉及的目录，找出只剩备份的现场。
+  ///
+  /// 只看这些目录而不是全盘扫描：全盘遍历在机械盘/网络盘上可能跑很久，
+  /// 而事故现场只会出现在产物落位过的目录。
+  List<BackupLeftover> _scanLocalBackupLeftovers() {
+    final dirs = <String>{
+      if (lastSavedPath != null && lastSavedPath!.isNotEmpty)
+        File(lastSavedPath!).parent.path,
+      for (final item in ledger.records)
+        if (item.ref.isNotEmpty && Directory(item.ref).existsSync()) item.ref,
+    };
+    final out = <BackupLeftover>[];
+    for (final dirPath in dirs) {
+      final dir = Directory(dirPath);
+      if (!dir.existsSync()) continue;
+      List<FileSystemEntity> entries;
+      try {
+        entries = dir.listSync(followLinks: false);
+      } catch (_) {
+        continue;
+      }
+      for (final e in entries) {
+        if (e is! File) continue;
+        final name = e.path.split(Platform.pathSeparator).last;
+        const suffix = '.mp4fix-bak';
+        if (!name.endsWith(suffix)) continue;
+        final originalName = name.substring(0, name.length - suffix.length);
+        // 正式名还在 = 这不是残留（可能是上次成功后被别的流程留下的旧备份）
+        final original = File(
+          '${dir.path}${Platform.pathSeparator}$originalName',
+        );
+        if (original.existsSync()) continue;
+        out.add(
+          BackupLeftover(
+            originalName: originalName,
+            backupName: name,
+            parentPath: '',
+            parentUri: dir.path,
+            size: e.lengthSync(),
+          ),
+        );
+      }
+    }
+    return out;
   }
 
   /// 把残留的 `.mp4fix-bak` 改回正式名，返回成功数量。
+  ///
+  /// Android 走 SAF；桌面直接 rename —— 旧实现非 Android 直接返回 0，
+  /// 桌面端点了「恢复」什么也不会发生。
   Future<int> restoreBackupLeftovers(List<BackupLeftover> items) async {
-    if (!AndroidPlatform.isSupported || items.isEmpty) return 0;
-    final tree = settings.scanInputTreeUri;
-    if (tree == null || tree.isEmpty) return 0;
+    if (items.isEmpty) return 0;
     var ok = 0;
     for (final it in items) {
-      final done = await AndroidPlatform.restoreBackup(
-        treeUri: tree,
-        backupName: it.backupName,
-        parentUri: it.parentUri,
-      );
+      bool done;
+      if (AndroidPlatform.isSupported) {
+        final tree = settings.scanInputTreeUri;
+        if (tree == null || tree.isEmpty) return ok;
+        done = await AndroidPlatform.restoreBackup(
+          treeUri: tree,
+          backupName: it.backupName,
+          parentUri: it.parentUri,
+        );
+      } else {
+        done = _restoreLocalBackup(it);
+      }
       if (done) {
         ok++;
         // 恢复出来的文件不再是「已修复」—— 它是**没修过的原片**。
@@ -356,6 +415,27 @@ class AppController extends ChangeNotifier {
       notifyListeners();
     }
     return ok;
+  }
+
+  /// 桌面端恢复：把 `x.mp4fix-bak` 改回 `x.mp4`。
+  ///
+  /// 正式名若已存在（说明后来又成功保存过），就不动 —— 那份备份是旧的。
+  bool _restoreLocalBackup(BackupLeftover it) {
+    try {
+      final backup = File(
+        '${it.parentUri}${Platform.pathSeparator}${it.backupName}',
+      );
+      if (!backup.existsSync()) return false;
+      final target = File(
+        '${it.parentUri}${Platform.pathSeparator}${it.originalName}',
+      );
+      if (target.existsSync()) return false;
+      backup.renameSync(target.path);
+      return true;
+    } catch (e) {
+      debugPrint('[MP4Fix] 恢复残留失败: ${it.backupName}: $e');
+      return false;
+    }
   }
 
   /// 收集诊断信息（路径 / 是否存在 / 平台），便于远程排查。

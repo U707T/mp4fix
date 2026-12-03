@@ -175,6 +175,21 @@ abstract final class Mp4Inspect {
     if (tracks.isEmpty) {
       return _corrupt(fileSize, '文件中没有媒体轨道');
     }
+    // 加密（DRM）文件：本工具不做解密，硬修只会产出不可播放的产物
+    // （moov 重建还会丢掉 pssh）。必须在"判定可修复"之前就拒绝。
+    if (tracks.any((t) => t.encrypted)) {
+      return InspectReport(
+        health: Mp4Health.unsupported,
+        detail: '该文件含加密（DRM）轨道（encv/enca），本工具不解密、也不会修改它。',
+        fileSize: fileSize,
+        trackCount: tracks.length,
+        videoSamples: 0,
+        audioSamples: 0,
+        interleaveMaxBytes: 0,
+        interleaveMeanBytes: 0,
+        faststart: true,
+      );
+    }
     _TrackInfo? video;
     _TrackInfo? audio;
     for (final t in tracks) {
@@ -661,6 +676,32 @@ abstract final class Mp4Inspect {
     return t;
   }
 
+  /// stsd 里是否出现加密样本描述（`encv` / `enca`）或 `sinf` / `schm` 标记。
+  ///
+  /// 只读前若干字节做特征匹配：stsd 的完整结构（版本/条目数/每条目的子盒）
+  /// 解析成本高，而这里只需要判断"是不是加密轨"，四个字节的 fourcc 足够。
+  static bool _isEncryptedSampleDescription(Uint8List stsd) {
+    if (stsd.length < 16) return false;
+    // stsd: size(4) type(4) version+flags(4) entryCount(4) 之后是各条目
+    final count = u32(stsd, 12);
+    var pos = 16;
+    for (var i = 0; i < count && pos + 8 <= stsd.length; i++) {
+      final entrySize = u32(stsd, pos);
+      if (entrySize < 8 || pos + entrySize > stsd.length) break;
+      final format = String.fromCharCodes(stsd, pos + 4, pos + 8);
+      if (format == 'encv' || format == 'enca') return true;
+      // 兼容：某些封装把 sinf/schm 直接放在条目里而不改 fourcc
+      final entry = String.fromCharCodes(
+        stsd.sublist(pos, pos + entrySize).where(
+          (c) => c >= 0x20 && c < 0x7f,
+        ),
+      );
+      if (entry.contains('sinf') || entry.contains('schm')) return true;
+      pos += entrySize;
+    }
+    return false;
+  }
+
   static void _parseStbl(
     SeekableInput input,
     _TrackInfo t,
@@ -696,6 +737,10 @@ abstract final class Mp4Inspect {
     for (final b in children) {
       final raw = readBytes(input, b.start, b.size);
       switch (b.type) {
+        case 'stsd':
+          // 加密轨的样本描述是 encv / enca（内部带 sinf/schm）。这里只做标记，
+          // 由调用方决定拒绝修复（绝不产出不可解密的"修好了"）。
+          t.encrypted = _isEncryptedSampleDescription(raw);
         case 'stsc':
           stsc = parseStsc(raw);
         case 'stco':
@@ -813,4 +858,10 @@ class _TrackInfo {
   /// 交错距离要判断「两条轨道在时间轴上重叠到哪」，没有它就分不清
   /// 「尾部没有音频」和「音频被摆到很远的地方」。
   double durationSeconds = 0;
+
+  /// 该轨道是否加密（stsd 里是 `encv` / `enca`，或带 `sinf`/`schm`）。
+  ///
+  /// 加密轨的样本是密文：本工具不做解密，硬"修复"只会产出**不可播放**的产物，
+  /// 而且 moov 重建会丢掉 `pssh`，用户拿到的文件连原 DRM 信息都没了。
+  bool encrypted = false;
 }

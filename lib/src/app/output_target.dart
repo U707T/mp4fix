@@ -130,50 +130,76 @@ class DirectoryOutputTarget implements OutputTarget {
     final target = File('${dir.path}${Platform.pathSeparator}'
         '${sanitizeOutputFileName(name)}');
 
-    // 安全落位（同名覆盖）：旧文件先改名为 .bak → 再把新文件移入 → 成功后删 .bak；
-    // 任一步失败都尽量把旧文件还原，避免"旧文件已删、新文件没写成"的窗口。
-    File? backup;
-    if (target.existsSync()) {
-      backup = File('${target.path}.mp4fix-bak');
-      if (backup.existsSync()) backup.deleteSync();
-      target.renameSync(backup.path);
-    }
+    // 安全落位（同名覆盖）。关键约束：**任何时刻至少有一份完整可播的文件**。
+    //
+    // 旧实现是「原文件改名成 .mp4fix-bak → 把 tmp rename/copy 进来」，跨卷时
+    // rename 会退化成整份拷贝（几 GB 几十秒到几分钟）；这段窗口里杀进程/关窗口，
+    // 磁盘上就只剩 `x.mp4.mp4fix-bak`（原片）+ 半截 `x.mp4`，而启动清理还会把
+    // tmp 里完整的新产物删掉。
+    //
+    // 现在：产物先在同目录写成 `x.mp4.mp4fix-part`（同卷 rename 即原子），
+    // 再「原文件让位成 .bak（已存在则 .bak.old）→ part 转正」，两次同目录 rename
+    // 之间的窗口是毫秒级，且任何一步失败都能把原文件还原。
+    final part = File('${target.path}.mp4fix-part');
     try {
+      // 1) 把源写到目标同目录的 .part：同卷 rename 走元数据操作，跨卷才拷贝。
       try {
-        // 用异步 API：跨卷（缓存盘 → 输出盘）时会退化为整份拷贝，
-        // 同步 copy 会把 UI 卡住几分钟（并行修复时还会拖住别的任务的
-        // 进度回调）。rename / copy / delete 都有对应的异步版本。
-        await source.rename(target.path);
+        await source.rename(part.path);
       } on FileSystemException {
-        // 跨卷（例如缓存盘 → 目标盘）rename 会失败：退回复制
-        await source.copy(target.path);
-        // 产物已经是完整的新文件；临时文件删不掉不算保存失败（留给清理）
+        await source.copy(part.path);
         try {
           await source.delete();
         } catch (_) {
           // 忽略：临时文件稍后由「清理临时文件」/ 启动清理处理
         }
       }
-    } catch (e) {
-      // 只有 rename / copy 失败才会到这里：target 可能是半截文件。
-      // 必须先删掉它 —— 否则 Windows 上 backup.renameSync(target) 会因
-      // 目标已存在而失败，用户的原文件就永久停在 `.mp4fix-bak`。
-      try {
-        if (target.existsSync()) target.deleteSync();
-      } catch (_) {
-        // 删不掉也要继续尝试还原
+
+      // 2) 原文件让位：已有 .bak 时改成 .bak.old（带时间戳），绝不无条件删旧备份。
+      File? backup;
+      if (target.existsSync()) {
+        backup = File('${target.path}.mp4fix-bak');
+        if (backup.existsSync()) {
+          final old = File(
+            '${backup.path}.old-${DateTime.now().millisecondsSinceEpoch}',
+          );
+          backup.renameSync(old.path);
+        }
+        target.renameSync(backup.path);
       }
+
+      // 3) part 转正（同目录 rename，原子替换）。
+      try {
+        part.renameSync(target.path);
+      } catch (e) {
+        // 转正失败：把原文件还原回去，part 留着供下次恢复/清理。
+        if (backup != null && backup.existsSync()) {
+          try {
+            backup.renameSync(target.path);
+          } catch (_) {
+            // 尽力而为：至少 .bak 还在，数据没丢
+          }
+        }
+        rethrow;
+      }
+
+      // 4) 成功后清掉备份（原文件已被新产物替换）。
       if (backup != null && backup.existsSync()) {
         try {
-          backup.renameSync(target.path);
+          backup.deleteSync();
         } catch (_) {
-          // 尽力而为：至少 .bak 还在，数据没丢
+          // 删不掉不影响结果：残留会被「恢复残留」功能识别
         }
+      }
+      return target.path;
+    } catch (e) {
+      // 任何一步失败：清掉半截 part，保证目录里不留下"看起来像成品"的残片。
+      try {
+        if (part.existsSync()) part.deleteSync();
+      } catch (_) {
+        // 忽略
       }
       rethrow;
     }
-    if (backup != null && backup.existsSync()) backup.deleteSync();
-    return target.path;
   }
 }
 

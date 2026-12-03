@@ -439,11 +439,31 @@ String applyNameRule(
 ///
 /// WebDAV 的 `entry.name`、`displayPath` 都是外部输入，可能包含 `/`、`\` 或
 /// `..`。这些字符串最终会拼到本地路径 / SAF 文档名里 —— 绝不能让它改变目录。
+///
+/// 同时清洗 Windows 非法字符（`\ / : * ? " < > |`）：远端名含 `?` / `:` 时
+/// 直接 `rename` 会抛 `FileSystemException`，而 `a:b.txt` 在 NTFS 上会被当成
+/// 「文件 a 的备用数据流」，用户看到的是"提示已保存、实际文件名不对"。
 String sanitizeOutputFileName(String raw) {
   final leaf = raw.split(RegExp(r'[/\\]')).last;
-  final cleaned = leaf.replaceAll(RegExp(r'[\x00-\x1f]'), '').trim();
+  var cleaned = leaf
+      .replaceAll(RegExp(r'[\x00-\x1f]'), '')
+      .replaceAll(RegExp(r'[:*?"<>|]'), '_')
+      .trim();
+  // Windows 不允许文件名以点或空格结尾
+  cleaned = cleaned.replaceAll(RegExp(r'[. ]+$'), '');
   if (cleaned.isEmpty || cleaned == '.' || cleaned == '..') {
     return 'output.mp4';
+  }
+  // Windows 保留设备名（CON / PRN / AUX / NUL / COM1-9 / LPT1-9，含带扩展名形式）
+  final dot = cleaned.indexOf('.');
+  final stem = (dot > 0 ? cleaned.substring(0, dot) : cleaned).toUpperCase();
+  const reserved = {
+    'CON', 'PRN', 'AUX', 'NUL',
+    'COM1', 'COM2', 'COM3', 'COM4', 'COM5', 'COM6', 'COM7', 'COM8', 'COM9',
+    'LPT1', 'LPT2', 'LPT3', 'LPT4', 'LPT5', 'LPT6', 'LPT7', 'LPT8', 'LPT9',
+  };
+  if (reserved.contains(stem)) {
+    cleaned = '_$cleaned';
   }
   return cleaned;
 }
