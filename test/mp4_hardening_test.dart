@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mp4fix/src/engine/engine.dart';
+import 'package:mp4fix/src/engine/sample_tables.dart';
 
 /// 引擎加固回归（RC 复查遗留项）：
 /// 损坏文件里的"巨大表计数"必须被判为损坏/抛可捕获的异常，
@@ -84,8 +85,53 @@ void main() {
     expect(
       Mp4Repair.mdatHeaderLength(useCo64: true),
       16,
-      reason: 'co64 布局的偏移基准按 16 字节头部计算；'
+      reason:
+          'co64 布局的偏移基准按 16 字节头部计算；'
           'payload 本身不足 4 GiB 时也不能退回 8 字节，否则所有样本偏移早 8 字节',
     );
+  });
+
+  test('固定大小样本表：精确边界通过，超出文件范围即拒绝', () {
+    final raw = Uint8List(20);
+    final fields = ByteData.sublistView(raw);
+    fields.setUint32(12, 4);
+    fields.setUint32(16, 3);
+    expect(parseStsz(raw, fileSize: 12), [4, 4, 4]);
+    expect(() => parseStsz(raw, fileSize: 11), throwsA(isA<RepairException>()));
+  });
+
+  test('正常分片夹具：预算按所有分片累计，精确边界通过', () {
+    final input = BytesSeekableInput(
+      fixture('fragmented.mp4').readAsBytesSync(),
+    );
+    try {
+      final top = readBoxes(input, 0, input.size);
+      final moofs = top.where((b) => b.type == 'moof').toList();
+      final moov = top.singleWhere((b) => b.type == 'moov');
+      final defaults = parseTrexDefaults(
+        input,
+        readBoxes(input, moov.payloadStart, moov.end),
+      );
+      int parse(int limit) {
+        final tracks = {
+          for (final id in defaults.keys) id: FragmentTrackSamples(id),
+        };
+        readFragmentSamples(
+          input,
+          moofs,
+          tracks,
+          defaults: defaults,
+          maxSamples: limit,
+        );
+        return tracks.values.fold<int>(0, (n, t) => n + t.count);
+      }
+
+      final count = parse(1000);
+      expect(count, greaterThan(1));
+      expect(parse(count), count);
+      expect(() => parse(count - 1), throwsA(isA<RepairException>()));
+    } finally {
+      input.close();
+    }
   });
 }

@@ -51,6 +51,9 @@ List<Box> readBoxes(SeekableInput input, int from, int to) {
   return list;
 }
 
+/// 均匀 stsz 展开上限（实现的资源限制，不是格式限制）。
+const int kMaxSampleCount = 20000000;
+
 /// 校验"头部 + 条目数 × 条目长度"是否落在盒内。
 ///
 /// 损坏 / 恶意文件常在此处声明巨大计数，直接按计数分配会造成超大数组

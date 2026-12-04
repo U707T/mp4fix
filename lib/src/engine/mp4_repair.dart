@@ -732,7 +732,7 @@ class Mp4Repair {
           chunkOffsets = parseStco(raw, is64: true);
           if (recordParts) t.stblParts.add(const _StblPart.offsets());
         case 'stsz':
-          sizes = parseStsz(raw);
+          sizes = parseStsz(raw, fileSize: _input.size);
           if (recordParts) t.stblParts.add(_StblPart.raw(raw));
         case 'stts':
           final e = parseStts(raw);

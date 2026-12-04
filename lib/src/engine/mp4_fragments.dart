@@ -95,9 +95,19 @@ void readFragmentSamples(
   Map<int, FragmentTrackSamples> tracks, {
   Map<int, FragmentTrackDefaults> defaults = const {},
   int maxMoofBytes = 64 << 20,
+  int maxSamples = 2000000,
 }) {
+  var remaining =
+      maxSamples - tracks.values.fold<int>(0, (n, t) => n + t.count);
+  void reserve(int count) {
+    if (count < 0 || count > remaining) {
+      throw RepairException('分片样本总数超过当前实现的内存预算');
+    }
+    remaining -= count;
+  }
+
   for (final moof in moofs) {
-    _readMoof(input, moof, tracks, defaults, maxMoofBytes);
+    _readMoof(input, moof, tracks, defaults, maxMoofBytes, reserve);
   }
 }
 
@@ -107,6 +117,7 @@ void _readMoof(
   Map<int, FragmentTrackSamples> tracks,
   Map<int, FragmentTrackDefaults> trex,
   int maxMoofBytes,
+  void Function(int) reserve,
 ) {
   if (moof.size > maxMoofBytes) throw RepairException('moof 盒过大（疑似损坏）');
   final raw = readBytes(input, moof.start, moof.size);
@@ -129,6 +140,7 @@ void _readMoof(
         tracks,
         trex,
         lastTrafDataEnd,
+        reserve,
       );
     }
     p += size;
@@ -148,6 +160,7 @@ int? _readTraf(
   Map<int, FragmentTrackSamples> tracks,
   Map<int, FragmentTrackDefaults> trex,
   int? previousTrafDataEnd,
+  void Function(int) reserve,
 ) {
   final end = start + size;
   final fileSize = input.size;
@@ -239,19 +252,31 @@ int? _readTraf(
           firstSampleFlags = u32(raw, q);
           q += 4;
         }
+        reserve(sampleCount);
         final perSample = _trunEntrySize(flags);
         if (q + sampleCount * perSample > p + bSize) {
           throw RepairException('trun 表长度异常（疑似损坏）');
         }
-
         // 数据起点：相对 base（默认-base-is-moof 时即 moof 起点）；
         // 未给 data_offset 时接在上一 run 之后（首个 run 则从 base 开始）。
-        final base = baseDataOffset ??
-            (defaultBaseIsMoof ? moofStart : (previousTrafDataEnd ?? moofStart));
-        final runStart =
-            dataOffset != null ? base + dataOffset : (lastRunEnd ?? base);
+        final base =
+            baseDataOffset ??
+            (defaultBaseIsMoof
+                ? moofStart
+                : (previousTrafDataEnd ?? moofStart));
+        final runStart = dataOffset != null
+            ? base + dataOffset
+            : (lastRunEnd ?? base);
         if (runStart < 0) throw RepairException('分片数据偏移异常（疑似损坏）');
 
+        if (sampleCount > 0 && (flags & 0x000200) == 0) {
+          final size = defaultSize ?? def.defaultSampleSize;
+          if (size <= 0 ||
+              runStart > fileSize ||
+              sampleCount > (fileSize - runStart) ~/ size) {
+            throw RepairException('trun 默认样本大小无效或数据越界');
+          }
+        }
         var cursor = (!tfdtUsed && tfdtValue != null) ? tfdtValue : t.nextDts;
         tfdtUsed = true;
         var off = runStart;

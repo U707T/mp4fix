@@ -45,11 +45,24 @@ List<int> parseStco(Uint8List raw, {required bool is64}) {
 }
 
 /// 解析 stsz（样本大小；uniform 形式展开成逐样本）。
-List<int> parseStsz(Uint8List raw) {
+///
+/// [fileSize] 给出时，uniform 形式还要校验「样本数 × 固定大小 ≤ 文件字节数」：
+/// 这条分支一个逐样本条目都不占，`checkTableFits` 的字节校验对它无效，
+/// 不额外校验的话 20 字节的盒声明 6000 万个样本就会直接分配 480 MB。
+List<int> parseStsz(Uint8List raw, {int? fileSize}) {
   if (raw.length < 20) throw RepairException('stsz 盒过小（疑似损坏）');
   final uniform = u32(raw, 12);
   final cnt = u32AsInt(raw, 16);
-  if (uniform == 0) checkTableFits(raw, cnt, 4, 20, 'stsz');
+  if (uniform == 0) {
+    checkTableFits(raw, cnt, 4, 20, 'stsz');
+  } else {
+    if (cnt < 0 || cnt > kMaxSampleCount) {
+      throw RepairException('stsz 样本数超过当前实现的内存预算');
+    }
+    if (fileSize != null && cnt > 0 && cnt > fileSize ~/ uniform) {
+      throw RepairException('stsz 表长度异常（疑似损坏）');
+    }
+  }
   final out = List<int>.filled(cnt, 0);
   if (uniform != 0) {
     out.fillRange(0, cnt, uniform);

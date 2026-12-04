@@ -748,7 +748,7 @@ abstract final class Mp4Inspect {
         case 'co64':
           offsets = parseStco(raw, is64: true);
         case 'stsz':
-          sizes = parseStsz(raw);
+          sizes = parseStsz(raw, fileSize: fileSize);
         case 'stts':
           final e = parseStts(raw);
           sttsCounts = e.counts;
