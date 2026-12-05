@@ -100,6 +100,48 @@ void main() {
     expect(() => parseStsz(raw, fileSize: 11), throwsA(isA<RepairException>()));
   });
 
+  // v2.9.9 的加固把 PCM 音轨误判成「损坏」：48 kHz × 4 字节的固定样本表，
+  // 26 分钟就有 7600 万个样本，超过 2000 万的硬上限 → 直接报
+  // 「stsz 样本数超过当前实现的内存预算」。真实片库里 27 个文件命中 13 个。
+  test('固定大小样本表：PCM 音轨的超大样本数不再被误判为损坏', () {
+    final raw = Uint8List(20);
+    final fields = ByteData.sublistView(raw);
+    // 4 字节/样本、7670 万个样本 ≈ 307 MB 载荷，放在 1 GB 文件里完全合法
+    fields.setUint32(12, 4);
+    fields.setUint32(16, 76705792);
+
+    final sizes = parseStsz(raw, fileSize: 1086951131);
+    expect(sizes.length, 76705792, reason: '样本数必须原样保留');
+    expect(sizes[0], 4);
+    expect(sizes[sizes.length - 1], 4, reason: '任意位置都取到同一个固定大小');
+
+    // 关键：不能物化成 7600 万个 8 字节整数（那是 613 MB）
+    expect(
+      sizes,
+      isA<UniformSizes>(),
+      reason: '固定大小必须走惰性视图，否则 Android 上直接 OOM',
+    );
+  });
+
+  test('固定大小样本表：载荷超过文件大小的仍判损坏', () {
+    final raw = Uint8List(20);
+    final fields = ByteData.sublistView(raw);
+    fields.setUint32(12, 4);
+    fields.setUint32(16, 1000000);
+    // 400 万字节载荷塞不进 100 字节的文件
+    expect(() => parseStsz(raw, fileSize: 100), throwsA(isA<RepairException>()));
+  });
+
+  test('惰性视图：越界读取抛 RangeError，不静默返回固定值', () {
+    final raw = Uint8List(20);
+    final fields = ByteData.sublistView(raw);
+    fields.setUint32(12, 4);
+    fields.setUint32(16, 3);
+    final sizes = parseStsz(raw, fileSize: 12);
+    expect(() => sizes[3], throwsRangeError);
+    expect(() => sizes[-1], throwsRangeError);
+  });
+
   test('正常分片夹具：预算按所有分片累计，精确边界通过', () {
     final input = BytesSeekableInput(
       fixture('fragmented.mp4').readAsBytesSync(),

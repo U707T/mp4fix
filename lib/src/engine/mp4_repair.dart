@@ -760,48 +760,73 @@ class Mp4Repair {
     }
     if (total != n) throw RepairException('stts 与 stsz 样本数不一致');
 
-    final dts = List<int>.filled(n, 0);
-    final dlt = List<int>.filled(n, 0);
-    var idx = 0;
-    var acc = 0;
-    for (var k = 0; k < counts.length; k++) {
-      var c = counts[k];
-      final d = deltas[k];
-      while (c-- > 0) {
-        dlt[idx] = d;
-        dts[idx] = acc;
-        acc += d;
-        idx++;
+    // PCM 音轨（48 kHz、每样本固定时长与大小）动辄几千万个样本。逐样本物化
+    // dts / deltas / srcOffsets / descIdx 四张表要 1.8 GB —— Android 上直接 OOM。
+    // 行程只有一段且样本大小固定时，这几个序列都是等差/常量，用惰性序列代替。
+    final uniformRun = counts.length == 1;
+    final uniformSize = sz.length > 0 && _isUniformSizes(sz);
+
+    final List<int> dts;
+    final List<int> dlt;
+    if (uniformRun) {
+      final d = deltas[0];
+      dts = LazyIntList(n, (i) => i * d);
+      dlt = LazyIntList(n, (_) => d);
+    } else {
+      dts = List<int>.filled(n, 0);
+      dlt = List<int>.filled(n, 0);
+      var idx = 0;
+      var acc = 0;
+      for (var k = 0; k < counts.length; k++) {
+        var c = counts[k];
+        final d = deltas[k];
+        while (c-- > 0) {
+          dlt[idx] = d;
+          dts[idx] = acc;
+          acc += d;
+          idx++;
+        }
       }
     }
 
-    final srcOff = List<int>.filled(n, 0);
-    final desc = List<int>.filled(n, 0);
-    var s = 0;
-    var e = 0;
-    for (var ci = 0; ci < offs.length; ci++) {
-      final chunkNo = ci + 1;
-      while (e + 1 < stsc.length && chunkNo >= stsc[e + 1][0]) {
-        e++;
-      }
-      final spc = stsc[e][1];
-      final d = stsc[e][2];
-      var o = offs[ci];
-      for (var k = 0; k < spc; k++) {
-        if (s >= n) {
-          // 末块声明多于实际样本：流式录制 / 被截断的文件很常见，
-          // 多出来的几个样本号没有数据可指 —— 截断即可，不必判整份文件损坏。
-          // 非末块出现同样情况才是真的表结构错乱，仍然报错。
-          if (ci == offs.length - 1) break;
-          throw RepairException('stsc/stco 与实际样本数不一致');
+    final List<int> srcOff;
+    final List<int> desc;
+    if (uniformSize && offs.length == 1 && stsc.length == 1) {
+      // 单块 + 固定样本大小 → 偏移就是 `块起点 + i × 样本大小`，描述号恒定。
+      final base = offs[0];
+      final step = sz[0];
+      final d = stsc[0][2];
+      srcOff = LazyIntList(n, (i) => base + i * step);
+      desc = LazyIntList(n, (_) => d);
+    } else {
+      srcOff = List<int>.filled(n, 0);
+      desc = List<int>.filled(n, 0);
+      var s = 0;
+      var e = 0;
+      for (var ci = 0; ci < offs.length; ci++) {
+        final chunkNo = ci + 1;
+        while (e + 1 < stsc.length && chunkNo >= stsc[e + 1][0]) {
+          e++;
         }
-        srcOff[s] = o;
-        desc[s] = d;
-        o += sz[s];
-        s++;
+        final spc = stsc[e][1];
+        final d = stsc[e][2];
+        var o = offs[ci];
+        for (var k = 0; k < spc; k++) {
+          if (s >= n) {
+            // 末块声明多于实际样本：流式录制 / 被截断的文件很常见，
+            // 多出来的几个样本号没有数据可指 —— 截断即可，不必判整份文件损坏。
+            // 非末块出现同样情况才是真的表结构错乱，仍然报错。
+            if (ci == offs.length - 1) break;
+            throw RepairException('stsc/stco 与实际样本数不一致');
+          }
+          srcOff[s] = o;
+          desc[s] = d;
+          o += sz[s];
+          s++;
+        }
       }
+      if (s != n) throw RepairException('stsc/stco 与实际样本数不一致');
     }
-    if (s != n) throw RepairException('stsc/stco 与实际样本数不一致');
 
     final fileSize = _input.size;
     for (var i = 0; i < n; i++) {
@@ -1243,9 +1268,23 @@ class _StblPart {
   final Uint8List? raw;
 }
 
+/// 样本大小是否全部相同。
+///
+/// 惰性视图（[UniformSizes]）天然全等，直接 true；普通表要真比一遍 ——
+/// 但那种表长度受 `checkTableFits` 限制（≤ 盒内条目数），不会是天量。
+bool _isUniformSizes(List<int> sz) {
+  if (sz is UniformSizes) return true;
+  final n = sz.length;
+  if (n == 0) return false;
+  final first = sz[0];
+  for (var i = 1; i < n; i++) {
+    if (sz[i] != first) return false;
+  }
+  return true;
+}
+
 class _Track {
   _Track(this.index);
-
   final int index;
   int timescale = 0;
   bool isVideo = false;

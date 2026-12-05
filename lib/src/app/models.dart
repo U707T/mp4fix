@@ -179,6 +179,11 @@ bool _hasErrno(String text, int errno) =>
     RegExp('\\berrno = $errno\\b').hasMatch(text);
 
 /// 统一的错误文案：常见 IO 错误给出可操作的中文提示，其余去掉异常类型前缀。
+///
+/// 最后一道闸是 [clampUiText]：任何异常对象的 `toString()` 都可能极长
+/// （VM 的 retaining path、嵌套 isolate 错误、超大堆栈）。把这种字符串原样
+/// 塞进提示条，界面会被撑成一大片看不懂的文本 —— 用户以为程序坏了。
+/// 这里统一截断，完整内容仍然可以从「设置 → 复制诊断信息」拿到。
 String describeError(Object e) {
   if (e is SafWriteCancelledException) return '已取消（原文件未改动）';
   final raw = e.toString();
@@ -206,12 +211,34 @@ String describeError(Object e) {
       raw.contains('disk is full')) {
     return '存储空间不足';
   }
-  return raw.replaceFirst(
-    RegExp(r'^(Bad state|Exception|StateError|FormatException|'
-        r'FileSystemException|PathNotFoundException|MissingPluginException|'
-        r'RepairException|WebDavException):\s*'),
-    '',
+  if (raw.contains('Out of memory') || raw.contains('OutOfMemory')) {
+    return '内存不足（文件样本表过大，或同时处理的任务太多）';
+  }
+  return clampUiText(
+    raw.replaceFirst(
+      RegExp(r'^(Bad state|Exception|StateError|FormatException|'
+          r'FileSystemException|PathNotFoundException|MissingPluginException|'
+          r'RepairException|WebDavException):\s*'),
+      '',
+    ),
   );
+}
+
+/// 界面文本的长度上限（字符）。
+///
+/// 提示条 / 任务行都是单行或两行省略，超过这个长度的内容显示不出来，
+/// 留着只会让布局参与计算 —— 提前截断。
+const int kMaxUiTextLength = 300;
+
+/// 把可能极长的诊断文本压到界面能承受的长度。
+///
+/// 只做「截断 + 换行折叠」，不改写内容 —— 错误原文对排查仍然有用，
+/// 完整版在「设置 → 复制诊断信息」里。
+String clampUiText(String text, {int max = kMaxUiTextLength}) {
+  // 折叠空白：异常 toString() 里常有成串换行/缩进，单行提示条用不上
+  final flat = text.replaceAll(RegExp(r'\s+'), ' ').trim();
+  if (flat.length <= max) return flat;
+  return '${flat.substring(0, max)}…（完整信息见「设置 → 复制诊断信息」）';
 }
 
 /// 从展示路径里取出相对目录（统一用 `/` 分隔；根目录返回空串）。

@@ -1497,7 +1497,9 @@ class AppController extends ChangeNotifier {
 
   void _applyReport(FixJob job, InspectReport report) {
     job.report = report;
-    job.message = report.detail;
+    // detail 来自引擎，正常情况是短句；仍然过一遍 clamp，防止异常输入
+    // 把整段诊断文本灌进任务行（列表只有一两行，长文本只会被截断成乱码）。
+    job.message = clampUiText(report.detail);
     job.status = switch (report.health) {
       Mp4Health.ok => JobStatus.ok,
       Mp4Health.needsReinterleave => JobStatus.needsFix,
