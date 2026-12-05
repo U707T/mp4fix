@@ -418,7 +418,19 @@ class Mp4Repair {
     for (final id in byId.keys) {
       fragTracks[id] = FragmentTrackSamples(id);
     }
-    readFragmentSamples(_input, moofs, fragTracks, defaults: trex);
+    final fragRead = readFragmentSamples(
+      _input,
+      moofs,
+      fragTracks,
+      defaults: trex,
+    );
+    if (fragRead.hasDropped) {
+      // 在写任何输出字节之前失败：分片样本的轨道无法归属时，强行继续只能
+      // 产出缺轨道（典型是「有画面没声音」）的文件，覆盖原片后不可恢复。
+      throw RepairException(
+        '${fragRead.description}，已停止修复（原文件未改动）',
+      );
+    }
 
     final mvhdTs = _boxTimescale(_mvhdRaw!);
 

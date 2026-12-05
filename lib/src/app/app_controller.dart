@@ -2151,7 +2151,12 @@ class AppController extends ChangeNotifier {
               sanitizeOutputFileName(settings.applyOutputName(job.name));
           // 与本地修复同一条底线：产物必须完整可解析才能落位。
           // 「保存到本地」同样会覆盖同名的旧产物，写坏了就无法恢复。
-          final invalid = await validateRepairOutputInIsolate(tmp);
+          // 轨道数对比用扫描阶段解析到的输入轨道数（输出少了轨道 = 丢样本）。
+          final invalid = await validateRepairOutputInIsolate(
+            tmp,
+            expectedBytes: result.bytesWritten,
+            expectedTrackCount: _webDavItems[job.id]?.report?.trackCount ?? 0,
+          );
           if (invalid != null) {
             job.status = JobStatus.failed;
             job.message = '已中止保存：$invalid（服务器原文件未改动）';
@@ -2390,6 +2395,8 @@ class AppController extends ChangeNotifier {
         final invalid = await validateRepairOutputInIsolate(
           tmp,
           expectedBytes: task.outputBytes,
+          // 引擎解析到的轨道数：输出少一条轨道 = 有样本被丢弃，绝不能落位。
+          expectedTrackCount: task.stats?.trackCount ?? 0,
         );
         if (invalid != null) {
           job.status = JobStatus.failed;

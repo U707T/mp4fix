@@ -85,11 +85,39 @@ class FragmentTrackSamples {
   int get count => sizes.length;
 }
 
+/// 分片样本读取结果：记录「有样本、但轨道无法归属」而被丢弃的数量。
+///
+/// **这不是可以忽略的容错**：`trun` 里声明了 N 个样本，但 `tfhd` 缺失 /
+/// 解析不出 `track_ID`，或该 ID 不在 moov 的 `trak` 里时，这些样本无法进入
+/// 任何输出轨道。以前这里直接 `break` 静默跳过，结果是一个「只有画面、没有
+/// 声音」的产物仍被报成修复成功并落位覆盖原片（原音轨随之不可恢复）。
+/// 调用方必须在 [droppedSamples] > 0 时报错，让检测判「损坏」、修复在写任何
+/// 字节之前失败。
+class FragmentSampleReadResult {
+  /// 无法归属的样本总数。
+  int droppedSamples = 0;
+
+  /// 涉及的 track_ID；`null` 表示 tfhd 缺失 / 解析不出 track_ID。
+  final Set<int?> droppedTrackIds = {};
+
+  bool get hasDropped => droppedSamples > 0;
+
+  /// 面向用户的说明（检测 / 修复错误信息共用）。
+  String get description {
+    final ids = droppedTrackIds
+        .map((id) => id == null ? '未知' : '$id')
+        .join('、');
+    return '分片轨道无法归属于 moov（track_ID=$ids，样本 $droppedSamples）';
+  }
+}
+
 /// 读取 [moofs] 内全部 `traf` 的样本，追加到 [tracks]（按 track_ID 分配）。
 ///
-/// 只处理 [tracks] 里已登记的轨道；未知轨道的 `traf` 跳过（容忍混入的
-/// hint / 元数据轨）。[defaults] 为 `mvex/trex` 缺省值。
-void readFragmentSamples(
+/// 只处理 [tracks] 里已登记的轨道；未知轨道的 `trun` 样本会被跳过，但**不会
+/// 静默**：[FragmentSampleReadResult.droppedSamples] 会记录丢弃数量，调用方
+/// 必须据此报错（见 [FragmentSampleReadResult]）。[defaults] 为 `mvex/trex`
+/// 缺省值。
+FragmentSampleReadResult readFragmentSamples(
   SeekableInput input,
   List<Box> moofs,
   Map<int, FragmentTrackSamples> tracks, {
@@ -106,9 +134,11 @@ void readFragmentSamples(
     remaining -= count;
   }
 
+  final result = FragmentSampleReadResult();
   for (final moof in moofs) {
-    _readMoof(input, moof, tracks, defaults, maxMoofBytes, reserve);
+    _readMoof(input, moof, tracks, defaults, maxMoofBytes, reserve, result);
   }
+  return result;
 }
 
 void _readMoof(
@@ -118,6 +148,7 @@ void _readMoof(
   Map<int, FragmentTrackDefaults> trex,
   int maxMoofBytes,
   void Function(int) reserve,
+  FragmentSampleReadResult result,
 ) {
   if (moof.size > maxMoofBytes) throw RepairException('moof 盒过大（疑似损坏）');
   final raw = readBytes(input, moof.start, moof.size);
@@ -141,6 +172,7 @@ void _readMoof(
         trex,
         lastTrafDataEnd,
         reserve,
+        result,
       );
     }
     p += size;
@@ -161,6 +193,7 @@ int? _readTraf(
   Map<int, FragmentTrackDefaults> trex,
   int? previousTrafDataEnd,
   void Function(int) reserve,
+  FragmentSampleReadResult result,
 ) {
   final end = start + size;
   final fileSize = input.size;
@@ -231,8 +264,6 @@ int? _readTraf(
         }
       case 'trun':
         final t = trackId == null ? null : tracks[trackId];
-        if (t == null) break; // 未知轨道：跳过
-        final def = trex[trackId] ?? FragmentTrackDefaults();
 
         if (p + 16 > p + bSize) throw RepairException('trun 盒过小（疑似损坏）');
         final flags = u32(raw, p + 8) & 0x00FFFFFF;
@@ -252,6 +283,17 @@ int? _readTraf(
           firstSampleFlags = u32(raw, q);
           q += 4;
         }
+        if (t == null) {
+          // 轨道无法归属（tfhd 缺失 / track_ID 对不上 moov 的 trak）。
+          // 这些样本没有可写入的输出轨道 —— 必须记录下来交给调用方报错，
+          // 绝不静默丢弃（否则会产出「只有画面、没有声音」的文件还报成功）。
+          if (sampleCount > 0) {
+            result.droppedSamples += sampleCount;
+            result.droppedTrackIds.add(trackId);
+          }
+          break;
+        }
+        final def = trex[trackId] ?? FragmentTrackDefaults();
         reserve(sampleCount);
         final perSample = _trunEntrySize(flags);
         if (q + sampleCount * perSample > p + bSize) {

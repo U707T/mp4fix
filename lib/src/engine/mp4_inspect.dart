@@ -373,7 +373,17 @@ abstract final class Mp4Inspect {
       }
     }
     try {
-      readFragmentSamples(input, moofs, fragTracks, defaults: trexDefaults);
+      final read = readFragmentSamples(
+        input,
+        moofs,
+        fragTracks,
+        defaults: trexDefaults,
+      );
+      // 有样本的 trun 找不到归属轨道（tfhd 缺失 / track_ID 与 moov 对不上）：
+      // 这些样本无法进入任何输出轨道，修复只能产出缺轨道的文件 → 判损坏。
+      if (read.hasDropped) {
+        return _corrupt(fileSize, read.description);
+      }
     } catch (e) {
       return _corrupt(fileSize, '分片解析失败：${errorMessage(e)}');
     }

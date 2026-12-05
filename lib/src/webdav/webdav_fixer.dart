@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import '../app/repair_validation.dart';
 import '../engine/engine.dart';
 import 'webdav_client.dart';
 import 'webdav_scanner.dart';
@@ -240,6 +241,21 @@ class WebDavFixer {
         },
       );
       if (cancelled()) return _cancelledResult();
+
+      // 上传前先校验产物：完整可解析、且轨道数不少于扫描时解析到的输入轨道数。
+      // 上传通道没有"落位"这一步，这是它唯一的产物闸门 —— 少了它，引擎丢样本
+      // 的产物会直接被当成修复成功传到服务器上。
+      final invalid = validateRepairOutput(
+        fixedFile,
+        expectedTrackCount: item.report?.trackCount ?? 0,
+      );
+      if (invalid != null) {
+        return FixResult(
+          ok: false,
+          cancelled: false,
+          message: '产物校验失败：$invalid（服务器原文件未改动）',
+        );
+      }
 
       // 3）上传副本（唯一命名：默认 原名_fixed.mp4；重名自动加序号）
       onPhase?.call('上传中', 0.75);
