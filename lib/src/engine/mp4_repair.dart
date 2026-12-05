@@ -764,7 +764,7 @@ class Mp4Repair {
     // dts / deltas / srcOffsets / descIdx 四张表要 1.8 GB —— Android 上直接 OOM。
     // 行程只有一段且样本大小固定时，这几个序列都是等差/常量，用惰性序列代替。
     final uniformRun = counts.length == 1;
-    final uniformSize = sz.length > 0 && _isUniformSizes(sz);
+    final uniformSize = sz.isNotEmpty && _isUniformSizes(sz);
 
     final List<int> dts;
     final List<int> dlt;

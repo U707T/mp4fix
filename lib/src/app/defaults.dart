@@ -31,3 +31,10 @@ abstract final class AppDefaults {
     return '$scheme://$webDavHost:$webDavPort${path.isEmpty ? '' : '/$path'}';
   }
 }
+
+/// 应用版本号（与 pubspec.yaml 的 version 保持一致，由 `version_consistency_test` 卡住）。
+///
+/// 放在这里而不是 `SettingsPage` 里：诊断信息（`collectDiagnostics`）也要用它，
+/// 而 AppController 不该反向依赖页面层。这是**唯一**的版本号来源，页面与诊断
+/// 信息都从这里取 —— 以前只写在页面里，发版时忘记同步就会对不上。
+const String kAppVersion = '3.0.0';

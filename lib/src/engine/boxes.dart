@@ -51,13 +51,15 @@ List<Box> readBoxes(SeekableInput input, int from, int to) {
   return list;
 }
 
-/// 均匀 stsz 展开上限（实现的资源限制，不是格式限制）。
-const int kMaxSampleCount = 20000000;
-
 /// 校验"头部 + 条目数 × 条目长度"是否落在盒内。
 ///
 /// 损坏 / 恶意文件常在此处声明巨大计数，直接按计数分配会造成超大数组
 /// （`OutOfMemoryError` 属于 Error，`catch (Exception)` 接不住，会直接把线程打崩）。
+///
+/// **不要再用「样本数上限」来防这件事**（v2.9.9 的教训）：PCM 音轨的样本数
+/// 天生就是千万级（48 kHz × 4 字节 ≈ 每秒 4.8 万），一刀切的上限会把正常
+/// 文件判成损坏。正确做法是让固定大小的表走惰性视图（见 `parseStsz`），
+/// 按"表体字节数是否装得下"和"载荷是否装得进文件"来判真假。
 void checkTableFits(
   Uint8List raw,
   int count,

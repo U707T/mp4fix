@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 
 import '../../engine/engine.dart';
 import '../app_scope.dart';
+import '../defaults.dart';
 import '../models.dart';
 import '../ui.dart';
 import '../widgets/ui_kit.dart';
@@ -12,7 +13,10 @@ class SettingsPage extends StatelessWidget {
   const SettingsPage({super.key});
 
   /// 与 pubspec.yaml 的 version 保持一致。
-  static const String appVersion = '2.9.10';
+  ///
+  /// 真正的常量在 `defaults.dart` 的 [kAppVersion]（诊断信息也要用，不能只挂在
+  /// 页面层）。这里保留一个转发，避免页面里到处出现两个名字。
+  static const String appVersion = kAppVersion;
 
   @override
   Widget build(BuildContext context) {

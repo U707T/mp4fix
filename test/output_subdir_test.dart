@@ -53,7 +53,13 @@ void main() {
       final saved = await DirectoryOutputTarget(out)
           .save(src, 'a.mp4', subDir: 'sub/dir');
 
-      expect(saved, '${out.path}/sub/dir/a.mp4');
+      // 返回的是本地路径，分隔符跟随平台（Windows 是 `\`）。
+      // 以前这里写死 `/`，在 Windows 上必然失败 —— 但 CI 跑 Linux 所以从没暴露。
+      final expected =
+          '${out.path}${Platform.pathSeparator}sub'
+          '${Platform.pathSeparator}dir'
+          '${Platform.pathSeparator}a.mp4';
+      expect(saved, expected);
       expect(File(saved).readAsStringSync(), 'x');
     });
 
@@ -103,6 +109,15 @@ void main() {
   });
 
   test('命名规则把不同源文件清洗成同名 → 自动加序号；重做也不覆盖另一个', () async {
+    // 这个用例需要在磁盘上真的建出 `a?.mp4` / `a*.mp4` 两个源文件。
+    // `?` `*` 在 Linux/macOS 上是合法文件名字符，在 Windows 上是**保留字符**，
+    // 连创建都做不到（errno = 123）。CI 跑 Linux，所以这段必须在那里跑；
+    // Windows 本地跳过，改由下面的纯逻辑用例守住分配器本身。
+    if (Platform.isWindows) {
+      markTestSkipped('Windows 无法创建含 ? * 的文件名；分配器逻辑由下一条用例覆盖');
+      return;
+    }
+
     final root = Directory('${tmp.path}/collide-in')..createSync();
     final out = Directory('${tmp.path}/collide-out')..createSync();
     // Linux 上 `?` / `*` 是合法文件名字符；命名规则会把它清洗成同一个目标名。
@@ -160,8 +175,32 @@ void main() {
     expect(File(secondPath).existsSync(), isTrue);
   });
 
-  test('端到端：扫描带子目录的文件夹 → 产物落在对应子目录', () async {
-    final root = Directory('${tmp.path}/in')..createSync();
+  // 上面那条端到端用例在 Windows 上无法构造输入（`?` `*` 是保留字符）。
+  // 分配器的**核心逻辑**与文件系统无关，这条纯逻辑用例在三个平台都能跑，
+  // 保证「同名自动加序号」这条行为不会被 Windows 的跳过掩盖掉。
+  test('OutputNameAllocator：同名自动加序号，已归属的不被抢占', () {
+    final alloc = OutputNameAllocator();
+
+    // 两个不同源文件清洗后都叫 a.mp4 → 第二个必须变成 a_2.mp4
+    expect(alloc.allocate('', 'a.mp4', sourceKey: 'src:one'), 'a.mp4');
+    expect(alloc.allocate('', 'a.mp4', sourceKey: 'src:two'), 'a_2.mp4');
+
+    // 同一个源重做：应拿回原来的名字，而不是继续加序号
+    expect(alloc.allocate('', 'a.mp4', sourceKey: 'src:one'), 'a.mp4');
+
+    // 第三个源 → a_3.mp4
+    expect(alloc.allocate('', 'a.mp4', sourceKey: 'src:three'), 'a_3.mp4');
+
+    // 子目录独立编号，互不影响
+    expect(alloc.allocate('sub', 'a.mp4', sourceKey: 'src:one'), 'a.mp4');
+    expect(alloc.allocate('sub', 'a.mp4', sourceKey: 'src:two'), 'a_2.mp4');
+
+    // 大小写不敏感：Windows 上 A.MP4 与 a.mp4 是同一个文件。
+    // 根目录此时已有 a.mp4 / a_2.mp4 / a_3.mp4 三个归属，所以顺延到 _4。
+    expect(alloc.allocate('', 'A.MP4', sourceKey: 'src:four'), 'A_4.MP4');
+  });
+
+  test('端到端：扫描带子目录的文件夹 → 产物落在对应子目录', () async {    final root = Directory('${tmp.path}/in')..createSync();
     Directory('${root.path}/sub1').createSync();
     Directory('${root.path}/sub2').createSync();
     for (final d in ['sub1', 'sub2']) {

@@ -55,7 +55,10 @@ List<int> parseStco(Uint8List raw, {required bool is64}) {
 /// 但内存只有 O(1)：每次取值都返回同一个固定大小。
 ///
 /// 调用方照旧当 `List<int>` 用（`length` / `[]` / `isEmpty` 全部有效），
-/// 只有真正需要物化时才 `List<int>.of(...)` —— 那种地方要先过 [kMaxSampleCount]。
+/// 只有真正需要物化时才 `List<int>.of(...)`。
+///
+/// 注意：**不要加「样本数上限」来防大表**（v2.9.9 就是这么做的，结果把
+/// 正常 PCM 音轨判成了损坏）。真伪判断靠下面两条字节校验即可。
 ///
 /// [fileSize] 给出时，uniform 形式还要校验「样本数 × 固定大小 ≤ 文件字节数」：
 /// 这条分支一个逐样本条目都不占，`checkTableFits` 的字节校验对它无效。

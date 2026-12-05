@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:isolate';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
@@ -13,6 +12,7 @@ import '../engine/engine.dart';
 import '../platform/android_platform.dart';
 import '../webdav/webdav.dart';
 import 'engine_tasks.dart';
+import 'defaults.dart';
 import 'models.dart';
 import 'output_target.dart';
 import '../common/parallel.dart';
@@ -438,10 +438,13 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  /// 收集诊断信息（路径 / 是否存在 / 平台），便于远程排查。
+  /// 收集诊断信息（版本 / 路径 / 是否存在 / 平台），便于远程排查。
   Future<String> collectDiagnostics() async {
     final lines = <String>[
       'MP4Fix 诊断信息',
+      // 版本号放最前面：用户报问题时最常漏的就是它，缺了它后面全是白排查。
+      // 从 defaults.dart 取，不反向依赖页面层（AppController 不该 import pages/）。
+      '版本: $kAppVersion',
       '平台: ${Platform.operatingSystem} ${Platform.operatingSystemVersion}',
       '设置: 阈值 ${settings.thresholdMb}MB · 含可优化=${settings.includeOptimizable}',
       '命名规则: ${settings.nameRuleId}',
@@ -466,7 +469,15 @@ class AppController extends ChangeNotifier {
     } catch (e) {
       lines.add('目录查询失败: ${describeError(e)}');
     }
-    lines.add('临时缓存: ${(_cacheDir?.path) ?? "（未初始化）"}');
+    // 缓存目录是**懒创建**的（第一次修复 / 清理时才建）。没建过就报
+    // 「未初始化」会让人以为坏了 —— 那其实是正常状态。这里只算路径、不建目录，
+    // 顺带把「目录在不在」也写清楚，省得来回问。
+    try {
+      final cache = await _cacheDirPath();
+      lines.add('临时缓存: ${cache.path}（存在: ${cache.existsSync()}）');
+    } catch (e) {
+      lines.add('临时缓存: 不可用（${describeError(e)}）');
+    }
     if (AndroidPlatform.isSupported) {
       final crash = await AndroidPlatform.readLastCrash();
       if (crash != null) {
@@ -518,6 +529,17 @@ class AppController extends ChangeNotifier {
     final dir = Directory('${tmp.path}/work');
     if (!dir.existsSync()) dir.createSync(recursive: true);
     return _cacheDir = dir;
+  }
+
+  /// 只读地算出缓存目录**应该**在哪，不创建、不写盘。
+  ///
+  /// 诊断信息只是「报告现状」，不该因为复制一份诊断就把目录建出来 ——
+  /// 那会让「存在: true」变成自己制造的假象。
+  Future<Directory> _cacheDirPath() async {
+    final cached = _cacheDir;
+    if (cached != null) return cached;
+    final tmp = await getTemporaryDirectory();
+    return Directory('${tmp.path}/work');
   }
 
   // ---------------------------------------------------------------- 任务工具
@@ -1142,7 +1164,9 @@ class AppController extends ChangeNotifier {
       final file = File(path);
       if (dir.existsSync()) {
         try {
-          final listing = await Isolate.run(() => listVideosSync(path));
+          // 走顶层入口：方法里直接 Isolate.run 会连 this 一起送进 isolate
+          // （见 engine_tasks.dart 里 listVideosInIsolate 的注释）
+          final listing = await listVideosInIsolate(path);
           for (final f in listing.files) {
             final name = f.path.split(Platform.pathSeparator).last;
             if (alreadyAdded(f.path, name)) {
@@ -1667,8 +1691,9 @@ class AppController extends ChangeNotifier {
       }
       _setRunning(JobSource.folder);
       // 目录列举放到后台 Isolate：网络盘 / 大目录下 listSync 会把界面卡死；
-      // 且逐个目录容忍失败（Windows 的 System Volume Information / junction 会拒绝访问）
-      final listing = await Isolate.run(() => listVideosSync(dirPath));
+      // 且逐个目录容忍失败（Windows 的 System Volume Information / junction 会拒绝访问）。
+      // 走顶层入口，理由同 listVideosInIsolate 的注释。
+      final listing = await listVideosInIsolate(dirPath);
       _setBatch(listing.files.length);
       if (listing.skipped > 0) {
         lastNotice = '已跳过 ${listing.skipped} 个无法读取的文件夹（权限 / 系统目录）';
@@ -2418,7 +2443,7 @@ class AppController extends ChangeNotifier {
     }
     for (final path in <String>['${tmp.path}/imports', '${tmp.path}/work']) {
       try {
-        await Isolate.run(() => deleteDirectoryContents(path));
+        await deleteDirectoryContentsInIsolate(path);
       } catch (_) {
         // 单个目录失败不影响启动
       }
@@ -2470,7 +2495,7 @@ class AppController extends ChangeNotifier {
     // 大目录删除放后台：这里动辄几 GB / 上千个文件，同步删会卡住界面
     for (final path in paths) {
       try {
-        await Isolate.run(() => deleteDirectoryContents(path));
+        await deleteDirectoryContentsInIsolate(path);
       } catch (_) {
         // 忽略单个失败（可能被占用）
       }
@@ -2481,20 +2506,5 @@ class AppController extends ChangeNotifier {
       // 忽略
     }
     notifyListeners();
-  }
-}
-
-/// 删除目录里的全部内容（保留目录本身；同步实现，须在后台 Isolate 中调用）。
-///
-/// 顶层函数：闭包只捕获一个字符串，不会把控制器的状态带进 Isolate。
-void deleteDirectoryContents(String path) {
-  final dir = Directory(path);
-  if (!dir.existsSync()) return;
-  for (final f in dir.listSync()) {
-    try {
-      f.deleteSync(recursive: true);
-    } catch (_) {
-      // 忽略单个失败（可能被占用）
-    }
   }
 }

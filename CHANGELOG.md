@@ -2,6 +2,49 @@
 
 本文件记录各版本的用户可见变更。完整技术细节见 README 的「本版要点」段落。
 
+## [3.0.0] - 2026-12-05
+
+### 🛠️ 修复：桌面端选好文件夹点「检查」必报 isolate 错误
+
+- **现象**：选好输入 / 输出文件夹，点「仅扫描」或「扫描并修复」，界面立刻出现
+  一行红字：
+  `Illegal argument in isolate message: object is unsendable - Library:'dart:async'
+  Class: _AsyncCompleter <- Instance of 'WidgetsFlutterBinding'`。
+  此时**什么文件都没被检测**，整个功能不可用。
+- **根因**：`AppController` 的方法里直接写了 `Isolate.run(() => listVideosSync(path))`。
+  Dart 的闭包按「**方法级 Context**」捕获变量 —— 同一个方法里只要还有别的闭包
+  引用了 `this`（`_notifyThrottled`、`_tickBatch` 这些回调），编译器就会把 `this`
+  放进共享 Context，于是要送进 isolate 的那个闭包也一并带上了整个 AppController。
+  而 AppController 通过 ChangeNotifier 的监听链连着 `WidgetsFlutterBinding`，
+  后者持有的 `_AsyncCompleter` 是**不可跨 isolate 发送**的对象。
+  **编译完全通过**，只在运行时炸，所以前两版没发现。
+- **修复**：把所有 `Isolate.run` 收进 `engine_tasks.dart` 的**顶层函数**
+  （`listVideosInIsolate` / `deleteDirectoryContentsInIsolate`）。顶层函数的闭包
+  只捕获自己的参数，与调用方方法的 Context 无关，从根上断掉这条捕获链。
+  `deleteDirectoryContents` 一并移过去，避免「控制器 → engine_tasks → 控制器」循环导入。
+- **回归防线**：两层，都做过变异验证（改回旧写法会失败）：
+  1. `test/folder_scan_test.dart` —— 在「有兄弟闭包引用 this、且 this 连着
+     Completer」的方法里调用这两个入口；
+  2. `test/scan_isolate_regression_test.dart` —— 走**真实调用链**
+     `AppController.scanFolder()`，并先给 controller 挂上监听器（复刻
+     `AppScope` → widget tree → binding 的链路）。这一条是必要的：单独测顶层
+     函数测不出这个 bug，只有「方法里存在引用 this 的兄弟闭包」才会触发。
+
+### 🧾 诊断信息更完整
+
+- 新增**版本号**（最前面）。用户报问题时最常漏的就是它，缺了它后面全是白排查。
+- 「临时缓存: （未初始化）」改为直接显示路径与是否存在。缓存目录本来就是
+  懒创建的，写「未初始化」会让人以为坏了。
+- 版本号收敛到 `defaults.dart` 的 `kAppVersion` 单一来源，页面与诊断都从这里取。
+
+### 🧪 本地验证可用性
+
+- `output_subdir_test.dart` 的两条用例原先在 Windows 上必失败（写死了 `/`
+  分隔符；文件名用了 `?` `*` 这类 Windows 保留字符），CI 跑 Linux 所以从没暴露。
+  现在路径断言跟随 `Platform.pathSeparator`，需要非法字符的那条在 Windows 上
+  跳过，另补一条**跨平台**的 `OutputNameAllocator` 纯逻辑用例守住同样行为。
+  本地 `flutter test` 现在是全绿的（227 通过 / 1 平台跳过）。
+
 ## [2.9.10] - 2026-12-05
 
 ### 🛠️ 修复：选好文件夹一点「检查」就满屏报错（v2.9.9 回归）

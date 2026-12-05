@@ -117,6 +117,55 @@ VideoFolderListing listVideosSync(String rootPath) {
   return (files: files, skipped: skipped);
 }
 
+/// 在后台 Isolate 中列举目录里的视频（[listVideosSync] 的异步入口）。
+///
+/// **必须走这个顶层函数，不要在 AppController 的方法里直接写
+/// `Isolate.run(() => listVideosSync(path))`**（v3.0.0 的教训）：
+///
+/// Dart 的闭包是按「方法级 Context」捕获变量的。同一个方法里只要还有别的闭包
+/// 引用了 `this`（比如 `_notifyThrottled`、`_tickBatch` 这类回调），编译器就会把
+/// `this` 放进共享 Context —— 于是要送进 isolate 的那个闭包也顺手带上了整个
+/// AppController，而它通过 ChangeNotifier 的监听链连着 `WidgetsFlutterBinding`。
+/// 结果是运行时抛：
+///
+/// ```
+/// Illegal argument in isolate message: object is unsendable -
+///   Library:'dart:async' Class: _AsyncCompleter
+///   <- Instance of 'WidgetsFlutterBinding'
+/// ```
+///
+/// 症状很隐蔽：**编译完全通过**，只在真正点「检查」时才炸。判定方法很简单 ——
+/// 把内联写法改回来，只要同一个方法里有兄弟闭包引用 `this` 就必然复现；
+/// 换成这里的顶层入口立刻恢复。两条回归用例守着这件事（都做过变异验证）：
+/// `test/scan_isolate_regression_test.dart`（真实调用链）与
+/// `test/folder_scan_test.dart`（入口本身）。
+///
+/// 顶层函数的闭包只捕获自己的参数，与调用方方法的 Context 无关，从根上避免。
+Future<VideoFolderListing> listVideosInIsolate(String rootPath) =>
+    Isolate.run(() => listVideosSync(rootPath));
+
+/// 在后台 Isolate 中删除目录内容（[deleteDirectoryContents] 的异步入口）。
+///
+/// 同 [listVideosInIsolate]：不要在方法里直接 `Isolate.run`。
+Future<void> deleteDirectoryContentsInIsolate(String path) =>
+    Isolate.run(() => deleteDirectoryContents(path));
+
+/// 删除目录里的全部内容（保留目录本身；同步实现，须在后台 Isolate 中调用）。
+///
+/// 放在本文件而不是 AppController 里：它要作为 isolate 入口被调用，留在控制器
+/// 文件里会形成「控制器 → engine_tasks → 控制器」的循环导入。
+void deleteDirectoryContents(String path) {
+  final dir = Directory(path);
+  if (!dir.existsSync()) return;
+  for (final f in dir.listSync()) {
+    try {
+      f.deleteSync(recursive: true);
+    } catch (_) {
+      // 忽略单个失败（可能被占用）
+    }
+  }
+}
+
 /// 后台修复任务的句柄：可监听进度、等待结果、取消。
 class RepairTask {
   RepairTask._(this._isolate, this._port, this._completer, this._exitPort);
