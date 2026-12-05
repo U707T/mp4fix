@@ -533,11 +533,11 @@ abstract final class Mp4Inspect {
         : _endSeconds(audio);
     if (winEnd < winStart) winEnd = winStart;
 
-    // 音频样本按时间有序（stts 即时间序），构造时间数组用于二分查找
-    final aTimes = Float64List(an);
-    for (var i = 0; i < an; i++) {
-      aTimes[i] = aDts[i] / audio.timescale;
-    }
+    // 音频时间轴按 stts 时间序排列，直接按索引取时间做二分查找。
+    // 以前先把它物化成 Float64List(an)：PCM 音轨 7600 万样本 ≈ 613 MB，
+    // 扫描 / 产物校验各跑一遍 —— 这里改成惰性取值（dts 本身已是惰性序列）。
+    final aTs = audio.timescale;
+    double aTime(int i) => aDts[i] / aTs;
 
     var count = 0;
     var max = 0;
@@ -551,20 +551,20 @@ abstract final class Mp4Inspect {
       vi += step;
       // 重叠窗口之外：这一端没有对端样本，不参与距离统计
       if (t < winStart || t > winEnd) continue;
-      final j = _lowerBound(aTimes, t);
+      final j = _lowerBoundTime(an, aTime, t);
       var best = -1;
       var bestSec = -1.0;
       var k = j - 1;
       if (k >= 0 && k < an) {
         best = (off - aOff[k]).abs();
-        bestSec = (t - aTimes[k]).abs();
+        bestSec = (t - aTime(k)).abs();
       }
       k = j;
       if (k >= 0 && k < an) {
         final d = (off - aOff[k]).abs();
         if (best < 0 || d < best) {
           best = d;
-          bestSec = (t - aTimes[k]).abs();
+          bestSec = (t - aTime(k)).abs();
         }
       }
       if (best >= 0) {
@@ -609,12 +609,17 @@ abstract final class Mp4Inspect {
     return end > start ? end - start : 0.0;
   }
 
-  static int _lowerBound(Float64List a, double v) {
+  /// 在有序时间轴（惰性取值）里找第一个 `>= v` 的下标。
+  static int _lowerBoundTime(
+    int length,
+    double Function(int index) timeAt,
+    double v,
+  ) {
     var lo = 0;
-    var hi = a.length;
+    var hi = length;
     while (lo < hi) {
       final mid = (lo + hi) >> 1;
-      if (a[mid] < v) {
+      if (timeAt(mid) < v) {
         lo = mid + 1;
       } else {
         hi = mid;
@@ -785,55 +790,88 @@ abstract final class Mp4Inspect {
     }
     if (total != n) throw RepairException('stts 与 stsz 样本数不一致');
 
-    final dts = List<int>.filled(n, 0);
-    var idx = 0;
-    var acc = 0;
-    for (var k = 0; k < counts.length; k++) {
-      var c = counts[k];
-      final d = deltas[k];
-      while (c-- > 0) {
-        dts[idx] = acc;
-        acc += d;
-        idx++;
-      }
-    }
-
-    final srcOff = List<int>.filled(n, 0);
-    var s = 0;
-    var e = 0;
-    for (var ci = 0; ci < offs.length; ci++) {
-      final chunkNo = ci + 1;
-      while (e + 1 < stscE.length && chunkNo >= stscE[e + 1][0]) {
-        e++;
-      }
-      final spc = stscE[e][1];
-      var o = offs[ci];
-      for (var k = 0; k < spc; k++) {
-        if (s >= n) {
-          // 末块声明多于实际样本：流式录制 / 被截断的文件很常见，
-          // 多出来的样本号没有数据可指 —— 截断即可，不必判整份文件损坏。
-          if (ci == offs.length - 1) break;
-          throw RepairException('stsc/stco 与实际样本数不一致');
+    // PCM 音轨（48 kHz、每样本固定时长与大小）动辄几千万个样本。检测侧以前无条件
+    // 物化 dts / srcOff 两张全量 List<int>（7600 万样本 ≈ 2 x 613 MB），扫描和
+    // 每次修复后的产物校验都会再跑一遍 —— Android 上直接 OOM。与修复侧同一策略：
+    // 行程只有一段时 dts 是等差数列、固定大小 + 单块时偏移也是等差数列，用惰性
+    // 序列代替（内存 O(1)）。
+    final uniformRun = counts.length == 1;
+    final List<int> dts;
+    final int totalTicks;
+    if (uniformRun) {
+      final d = deltas[0];
+      dts = LazyIntList(n, (i) => i * d);
+      totalTicks = n * d;
+    } else {
+      dts = List<int>.filled(n, 0);
+      var idx = 0;
+      var acc = 0;
+      for (var k = 0; k < counts.length; k++) {
+        var c = counts[k];
+        final d = deltas[k];
+        while (c-- > 0) {
+          dts[idx] = acc;
+          acc += d;
+          idx++;
         }
-        srcOff[s] = o;
-        o += sz[s];
-        s++;
       }
+      totalTicks = acc;
     }
-    if (s != n) throw RepairException('stsc/stco 与实际样本数不一致');
 
-    for (var i = 0; i < n; i++) {
-      if (sz[i] < 0) throw RepairException('样本大小异常');
-      final end = srcOff[i] + sz[i];
-      if (srcOff[i] < 0 || end > fileSize) {
-        throw RepairException('样本数据越界（文件可能被截断）');
+    final List<int> srcOff;
+    final uniformSizes = sz is UniformSizes ? sz : null;
+    if (uniformSizes != null && offs.length == 1 && stscE.length == 1) {
+      // 单块 + 固定样本大小：偏移就是 `块起点 + i × 样本大小`，无需逐样本展开。
+      final base = offs[0];
+      final step = uniformSizes.value;
+      final spc = stscE[0][1];
+      if (spc < n) throw RepairException('stsc/stco 与实际样本数不一致');
+      if (n > 0) {
+        // 偏移单调递增，只需检查最后一个样本的末端是否越界。
+        final end = base + n * step;
+        if (base < 0 || end > fileSize) {
+          throw RepairException('样本数据越界（文件可能被截断）');
+        }
+      }
+      srcOff = LazyIntList(n, (i) => base + i * step);
+    } else {
+      srcOff = List<int>.filled(n, 0);
+      var s = 0;
+      var e = 0;
+      for (var ci = 0; ci < offs.length; ci++) {
+        final chunkNo = ci + 1;
+        while (e + 1 < stscE.length && chunkNo >= stscE[e + 1][0]) {
+          e++;
+        }
+        final spc = stscE[e][1];
+        var o = offs[ci];
+        for (var k = 0; k < spc; k++) {
+          if (s >= n) {
+            // 末块声明多于实际样本：流式录制 / 被截断的文件很常见，
+            // 多出来的样本号没有数据可指 —— 截断即可，不必判整份文件损坏。
+            if (ci == offs.length - 1) break;
+            throw RepairException('stsc/stco 与实际样本数不一致');
+          }
+          srcOff[s] = o;
+          o += sz[s];
+          s++;
+        }
+      }
+      if (s != n) throw RepairException('stsc/stco 与实际样本数不一致');
+
+      for (var i = 0; i < n; i++) {
+        if (sz[i] < 0) throw RepairException('样本大小异常');
+        final end = srcOff[i] + sz[i];
+        if (srcOff[i] < 0 || end > fileSize) {
+          throw RepairException('样本数据越界（文件可能被截断）');
+        }
       }
     }
 
     t.samples = n;
     t.dts = dts;
     t.offsets = srcOff;
-    t.durationSeconds = acc / t.timescale;
+    t.durationSeconds = totalTicks / t.timescale;
   }
 
   /// ctts 结构硬检查：盒长与条目数自洽性（检测"corrupted CTTS"一类问题的前半段）。
