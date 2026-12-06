@@ -97,6 +97,13 @@ class SettingsPage extends StatelessWidget {
                         .updateSettings((s) => s.includeOptimizable = v)
                     : null,
               ),
+              // B3：阈值改完必须提示「当前列表还是旧阈值算的」，否则用户会以为
+              // 已经对现有任务生效。提示一次，关掉或重新扫描后消失。
+              if (controller.settingsRescanHint != null)
+                NoticeStrip(
+                  text: controller.settingsRescanHint!,
+                  onClose: controller.dismissSettingsRescanHint,
+                ),
             ],
           ),
           SectionCard(

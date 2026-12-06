@@ -24,6 +24,23 @@ class OutputValidationException implements Exception {
   String toString() => message;
 }
 
+/// 产物校验结果：`error == null` 表示通过，[report] 是产物那次解析的报告。
+///
+/// 校验本来就要完整解析一遍产物的 moov；把这份报告一起带出来，修复后的
+/// 「前后对比卡」（A1）就能直接复用，**不用再解析一次大文件**（报告里提示的
+/// 大 PCM 文件额外解析开销正是指这个）。
+class RepairOutputCheck {
+  const RepairOutputCheck({this.error, this.report});
+
+  /// 失败原因（通过时为 null）。
+  final String? error;
+
+  /// 产物解析报告。校验失败时可能为 null；通过时一定有值。
+  final InspectReport? report;
+
+  bool get ok => error == null;
+}
+
 /// 校验修复产物是否可安全落位。返回 null 表示通过，否则返回失败原因。
 ///
 /// [expectedBytes] 为引擎报告的预期输出大小（拿不到时传 0 跳过大小比对）。
@@ -32,14 +49,30 @@ String? validateRepairOutput(
   File output, {
   int expectedBytes = 0,
   int expectedTrackCount = 0,
+}) =>
+    checkRepairOutput(
+      output,
+      expectedBytes: expectedBytes,
+      expectedTrackCount: expectedTrackCount,
+    ).error;
+
+/// 同 [validateRepairOutput]，但把产物解析报告一起返回（供「修复前后对比卡」用）。
+RepairOutputCheck checkRepairOutput(
+  File output, {
+  int expectedBytes = 0,
+  int expectedTrackCount = 0,
 }) {
-  if (!output.existsSync()) return '产物不存在（修复可能未完成）';
-  final size = output.lengthSync();
-  if (size <= 0) return '产物为空文件（0 字节）';
-  if (expectedBytes > 0 && size != expectedBytes) {
-    return '产物大小不符（$size ≠ 预期 $expectedBytes 字节）';
+  if (!output.existsSync()) {
+    return const RepairOutputCheck(error: '产物不存在（修复可能未完成）');
   }
-  if (size < 16) return '产物过小，不是有效的 MP4';
+  final size = output.lengthSync();
+  if (size <= 0) return const RepairOutputCheck(error: '产物为空文件（0 字节）');
+  if (expectedBytes > 0 && size != expectedBytes) {
+    return RepairOutputCheck(
+      error: '产物大小不符（$size ≠ 预期 $expectedBytes 字节）',
+    );
+  }
+  if (size < 16) return const RepairOutputCheck(error: '产物过小，不是有效的 MP4');
 
   // 结构校验：能被检测器读出 moov 且不判「损坏」才算合格。
   // 注意这里用很宽的阈值 —— 只关心"文件是否完整"，不关心交错质量。
@@ -52,18 +85,20 @@ String? validateRepairOutput(
       interleaveThresholdSeconds: 1e9,
     );
     if (report.health == Mp4Health.corrupt) {
-      return '产物结构损坏：${report.detail}';
+      return RepairOutputCheck(error: '产物结构损坏：${report.detail}');
     }
     if (report.videoSamples == 0 && report.audioSamples == 0) {
-      return '产物里没有可读的媒体样本';
+      return const RepairOutputCheck(error: '产物里没有可读的媒体样本');
     }
     if (expectedTrackCount > 0 && report.trackCount < expectedTrackCount) {
-      return '产物轨道数不符（${report.trackCount} < 引擎解析到的 '
-          '$expectedTrackCount）—— 可能有轨道/样本在修复中被丢弃';
+      return RepairOutputCheck(
+        error: '产物轨道数不符（${report.trackCount} < 引擎解析到的 '
+            '$expectedTrackCount）—— 可能有轨道/样本在修复中被丢弃',
+      );
     }
-    return null;
+    return RepairOutputCheck(report: report);
   } catch (e) {
-    return '产物无法解析：${errorMessage(e)}';
+    return RepairOutputCheck(error: '产物无法解析：${errorMessage(e)}');
   } finally {
     input?.close();
   }
@@ -75,22 +110,22 @@ String? validateRepairOutput(
 /// 直接在业务方法里写 `Isolate.run(() => validate(...))` 时，Dart 可能把
 /// 外层上下文（`RepairTask` 里的 Completer / ReceivePort）一起捕获，
 /// 导致 “Illegal argument in isolate message: object is unsendable”。
-Future<String?> validateRepairOutputInIsolate(
+Future<RepairOutputCheck> validateRepairOutputInIsolate(
   File output, {
   int expectedBytes = 0,
   int expectedTrackCount = 0,
 }) {
   final path = output.path;
   return Isolate.run(
-    () => _validateRepairOutputPath(path, expectedBytes, expectedTrackCount),
+    () => _checkRepairOutputPath(path, expectedBytes, expectedTrackCount),
   );
 }
 
-String? _validateRepairOutputPath(
+RepairOutputCheck _checkRepairOutputPath(
   String path,
   int expectedBytes,
   int expectedTrackCount,
-) => validateRepairOutput(
+) => checkRepairOutput(
   File(path),
   expectedBytes: expectedBytes,
   expectedTrackCount: expectedTrackCount,

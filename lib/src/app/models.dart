@@ -308,7 +308,207 @@ class FixJob {
   /// 产物位置（本地路径 / 远端文件名）。
   String? outputPath;
 
+  /// 修复前后的结构化对比（A1）：检测阶段的 [report] 与产物校验阶段重新解析
+  /// 得到的报告在这里比一次。修复失败 / 取消 / 复用时为 null。
+  FixComparison? comparison;
+
   bool get busy => status.busy;
+}
+
+/// 「修复前后」对比卡的数据（A1）。
+///
+/// 数据来源全部是**已有的**两份 `InspectReport`：输入是检测阶段的结果
+/// （[FixJob.report]），输出是落位前 `validateRepairOutput` 本来就要做的那次
+/// 解析 —— 不额外多读一遍大文件（大 PCM 文件多一次解析的代价正是报告里提的
+/// 风险），因此这里只做纯数据搬运。
+class FixComparison {
+  const FixComparison({
+    required this.interleaveBytesBefore,
+    required this.interleaveBytesAfter,
+    required this.secondsBefore,
+    required this.secondsAfter,
+    required this.faststartBefore,
+    required this.faststartAfter,
+    required this.tracksBefore,
+    required this.tracksAfter,
+    required this.videoSamplesBefore,
+    required this.videoSamplesAfter,
+    required this.audioSamplesBefore,
+    required this.audioSamplesAfter,
+  });
+
+  factory FixComparison.of(InspectReport before, InspectReport after) =>
+      FixComparison(
+        interleaveBytesBefore: before.interleaveMaxBytes,
+        interleaveBytesAfter: after.interleaveMaxBytes,
+        secondsBefore: before.interleaveMaxSeconds,
+        secondsAfter: after.interleaveMaxSeconds,
+        faststartBefore: before.faststart,
+        faststartAfter: after.faststart,
+        tracksBefore: before.trackCount,
+        tracksAfter: after.trackCount,
+        videoSamplesBefore: before.videoSamples,
+        videoSamplesAfter: after.videoSamples,
+        audioSamplesBefore: before.audioSamples,
+        audioSamplesAfter: after.audioSamples,
+      );
+
+  /// 最大交错距离（字节）：修复前 → 修复后。
+  final int interleaveBytesBefore;
+  final int interleaveBytesAfter;
+
+  /// 最大时间错位（秒）：修复前 → 修复后。
+  final double secondsBefore;
+  final double secondsAfter;
+
+  final bool faststartBefore;
+  final bool faststartAfter;
+
+  final int tracksBefore;
+  final int tracksAfter;
+  final int videoSamplesBefore;
+  final int videoSamplesAfter;
+  final int audioSamplesBefore;
+  final int audioSamplesAfter;
+
+  /// 交错距离是否变好（相等不算「变好」）。
+  bool get bytesImproved => interleaveBytesAfter < interleaveBytesBefore;
+
+  /// 时间错位是否变好。
+  bool get secondsImproved => secondsAfter < secondsBefore;
+
+  /// 是否把 moov 前置了。
+  bool get faststartFixed => !faststartBefore && faststartAfter;
+
+  /// 轨道数没有减少（= 没有整条轨道被丢掉）。
+  bool get tracksKept => tracksAfter >= tracksBefore;
+
+  /// 样本数没有减少（修复只做重排 / 丢弃尾部垃圾，正常应当持平）。
+  int get samplesBefore => videoSamplesBefore + audioSamplesBefore;
+  int get samplesAfter => videoSamplesAfter + audioSamplesAfter;
+  bool get samplesKept => samplesAfter >= samplesBefore;
+
+  /// 这次修复是否确实有可感知的改善。
+  bool get improved => bytesImproved || secondsImproved || faststartFixed;
+}
+
+/// 最近一次操作的结果（B1：三页共用的只读展示 + 导航栏状态点）。
+///
+/// 与 `lastNotice` 分工：`lastNotice` 是「当前页顶部那条可关闭的提示」（还承载
+/// 拖入跳过、目录不可访问这类一次性消息）；本对象只记录**一次完整操作**
+/// （扫描 / 检测 / 批量修复）的真实结果与时间，切页后仍能看到上一轮发生了什么。
+enum LastRunOutcome {
+  /// 全部成功（或全部正常，没有失败 / 取消）。
+  success,
+
+  /// 有成功也有失败 / 读取失败。
+  partial,
+
+  /// 全部失败。
+  failed,
+
+  /// 用户中途停止。
+  cancelled,
+
+  /// 没有可处理的项（例如扫描完一个空目录）。
+  info,
+}
+
+extension LastRunOutcomeX on LastRunOutcome {
+  String get label => switch (this) {
+    LastRunOutcome.success => '成功',
+    LastRunOutcome.partial => '部分失败',
+    LastRunOutcome.failed => '失败',
+    LastRunOutcome.cancelled => '已停止',
+    LastRunOutcome.info => '无待处理项',
+  };
+}
+
+class LastRunSummary {
+  const LastRunSummary({
+    required this.source,
+    required this.outcome,
+    required this.text,
+    this.failureReason,
+    required this.at,
+  });
+
+  final JobSource source;
+  final LastRunOutcome outcome;
+
+  /// 一句话结果（通常就是当轮 `lastNotice` 的汇总）。
+  final String text;
+
+  /// 第一条失败原因（`文件名 — 原因`），没有失败时为 null。
+  final String? failureReason;
+
+  final DateTime at;
+
+  String get sourceLabel => switch (source) {
+    JobSource.local => '本地文件',
+    JobSource.folder => '文件夹',
+    JobSource.webdav => 'WebDAV',
+  };
+
+  /// 相对时间文案（纯函数，便于测试）。
+  ///
+  /// 不做本地化 / 依赖 intl：只区分「刚刚 / N 分钟前 / N 小时前 / 具体时间」。
+  String whenText(DateTime now) {
+    final diff = now.difference(at);
+    if (diff.isNegative || diff.inSeconds < 60) return '刚刚';
+    if (diff.inMinutes < 60) return '${diff.inMinutes} 分钟前';
+    if (diff.inHours < 24 && now.day == at.day) return '${diff.inHours} 小时前';
+    String two(int n) => n < 10 ? '0$n' : '$n';
+    final clock = '${two(at.hour)}:${two(at.minute)}';
+    if (now.year == at.year && now.month == at.month && now.day == at.day) {
+      return clock;
+    }
+    return '${at.month}月${at.day}日 $clock';
+  }
+}
+
+/// 批处理预演（A2）：把「准备修哪些 / 落到哪 / 预计占多少」先摆出来，不写文件。
+///
+/// 预演与实际执行的偏差来源：重名自动加序号、权限、预估体积按输入大小算
+/// （输出通常略大于输入）。所以界面上必须标注「预演非保证」。
+class FixPlanItem {
+  const FixPlanItem({
+    required this.sourceName,
+    required this.targetName,
+    required this.estimatedBytes,
+  });
+
+  /// 源文件的展示路径（相对扫描根目录）。
+  final String sourceName;
+
+  /// 产物相对路径（`sub/name.mp4`；上传副本模式下是远端副本名）。
+  final String targetName;
+
+  /// 预估产物体积（按输入大小估算，偏保守）。
+  final int estimatedBytes;
+}
+
+class FixPlan {
+  const FixPlan({
+    required this.source,
+    required this.outputDescription,
+    required this.items,
+    required this.totalEstimatedBytes,
+    required this.uploadCopies,
+  });
+
+  final JobSource source;
+
+  /// 产物会放到哪（输出目录 / SAF 文件夹 / 远端副本）。
+  final String outputDescription;
+
+  final List<FixPlanItem> items;
+  final int totalEstimatedBytes;
+
+  /// WebDAV 上传副本模式（不写本地）。
+  final bool uploadCopies;
+
+  int get count => items.length;
 }
 
 /// 尝试把「整串地址」（`http://host:port/path`）拆成表单字段。

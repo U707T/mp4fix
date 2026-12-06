@@ -14,6 +14,7 @@ class FixResult {
     this.remoteName,
     this.remoteUrl,
     this.bytesWritten = 0,
+    this.outputReport,
   });
 
   final bool ok;
@@ -28,6 +29,9 @@ class FixResult {
 
   /// 修复产物的字节数（只读模式用来校验本地文件）。
   final int bytesWritten;
+
+  /// 上传前校验产物时解析出的报告（A1「修复前后对比卡」复用，不再多解析一遍）。
+  final InspectReport? outputReport;
 
   @override
   String toString() => 'FixResult(ok=$ok, cancelled=$cancelled, $message)';
@@ -249,15 +253,15 @@ class WebDavFixer {
       // 上传前先校验产物：完整可解析、且轨道数不少于扫描时解析到的输入轨道数。
       // 上传通道没有"落位"这一步，这是它唯一的产物闸门 —— 少了它，引擎丢样本
       // 的产物会直接被当成修复成功传到服务器上。
-      final invalid = validateRepairOutput(
+      final check = checkRepairOutput(
         fixedFile,
         expectedTrackCount: item.report?.trackCount ?? 0,
       );
-      if (invalid != null) {
+      if (!check.ok) {
         return FixResult(
           ok: false,
           cancelled: false,
-          message: '产物校验失败：$invalid（服务器原文件未改动）',
+          message: '产物校验失败：${check.error}（服务器原文件未改动）',
         );
       }
 
@@ -315,6 +319,7 @@ class WebDavFixer {
         remoteName: client.fileNameOf(target),
         // 记录完整 URL：「复用上次修复结果」前要能 stat 到这个副本。
         remoteUrl: target,
+        outputReport: check.report,
       );
     } on RepairCancelledException {
       return _cancelledResult();

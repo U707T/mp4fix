@@ -1,15 +1,35 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../engine/engine.dart';
+import '../app_controller.dart';
 import '../app_scope.dart';
 import '../models.dart';
+import '../ui.dart';
 import 'ui_kit.dart';
 
-/// 任务列表项：文件名 / 状态 / 说明 / 进度。
+/// 任务列表项：文件名 / 状态 / 说明 / 进度 / 修复前后对比 / 产物操作。
 class JobTile extends StatelessWidget {
   const JobTile({super.key, required this.job});
 
   final FixJob job;
+
+  /// 「复制路径」：桌面复制绝对路径，Android 复制产物展示名（SAF / 下载目录
+  /// 拿不到裸路径，报告里也提示过 11+ 分区存储的限制）。
+  Future<void> _copyOutputPath(BuildContext context, AppController controller) async {
+    final ref = controller.jobOutputReference(job);
+    if (ref == null || ref.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('没有可复制的产物路径')),
+      );
+      return;
+    }
+    await Clipboard.setData(ClipboardData(text: ref));
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('已复制产物路径：$ref')),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -23,6 +43,9 @@ class JobTile extends StatelessWidget {
         !controller.running;
     // 已修复（复用上次结果）→ 可以「重做」（清掉记录重新检测 + 修复）
     final canRedo = status == JobStatus.reused && !controller.running;
+    // 已落位的任务：行尾给「打开产物 / 复制路径」（B2）。
+    final hasOutput =
+        status.finished && controller.jobOutputReference(job) != null;
 
     return Card(
       elevation: 0,
@@ -97,29 +120,144 @@ class JobTile extends StatelessWidget {
                 ),
               ),
             ],
-            if (canRetry || canRedo)
+            // A1：修复前后对比卡（数据复用检测 / 产物校验两份报告）。
+            // 只在真正落位成功后展示：落位失败时产物已被清掉，没有对比可看。
+            if (job.comparison != null && status.finished) ...[
+              const SizedBox(height: Insets.gap),
+              _ComparisonCard(comparison: job.comparison!),
+            ],
+            if (hasOutput || canRetry || canRedo)
               Align(
                 alignment: Alignment.centerRight,
-                child: TextButton.icon(
-                  onPressed: () => canRedo
-                      ? controller.redoJob(job)
-                      : (job.source == JobSource.webdav
-                          ? controller.fixWebDavJobs(only: [job], force: true)
-                          : controller.fixJobs(job.source,
-                              only: [job], force: true)),
-                  icon: Icon(
-                    canRedo ? Icons.refresh_rounded : Icons.build_rounded,
-                    size: 18,
-                  ),
-                  label: Text(
-                    canRedo
-                        ? '重做'
-                        : (status.fixable ? '修复这条' : '重试'),
-                  ),
+                child: Wrap(
+                  spacing: Insets.gap / 2,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    if (hasOutput && controller.canOpenOutputLocation)
+                      IconButton(
+                        tooltip: '在文件管理器中显示产物',
+                        visualDensity: VisualDensity.compact,
+                        iconSize: Insets.iconSmall,
+                        icon: const Icon(Icons.folder_open_rounded),
+                        onPressed: () => guardUi(
+                          context,
+                          () async {
+                            await controller.revealJobOutput(job);
+                          },
+                        ),
+                      ),
+                    if (hasOutput)
+                      IconButton(
+                        tooltip: '复制产物路径',
+                        visualDensity: VisualDensity.compact,
+                        iconSize: Insets.iconSmall,
+                        icon: const Icon(Icons.copy_rounded),
+                        onPressed: () => _copyOutputPath(context, controller),
+                      ),
+                    if (canRetry || canRedo)
+                      TextButton.icon(
+                        onPressed: () => canRedo
+                            ? controller.redoJob(job)
+                            : (job.source == JobSource.webdav
+                                ? controller.fixWebDavJobs(
+                                    only: [job], force: true)
+                                : controller.fixJobs(job.source,
+                                    only: [job], force: true)),
+                        icon: Icon(
+                          canRedo ? Icons.refresh_rounded : Icons.build_rounded,
+                          size: 18,
+                        ),
+                        label: Text(
+                          canRedo
+                              ? '重做'
+                              : (status.fixable ? '修复这条' : '重试'),
+                        ),
+                      ),
+                  ],
                 ),
               ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+/// 「修复前后」对比卡（A1）：一行标题 + 4 行指标，全部来自已有报告。
+class _ComparisonCard extends StatelessWidget {
+  const _ComparisonCard({required this.comparison});
+
+  final FixComparison comparison;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final text = Theme.of(context).textTheme;
+    final c = comparison;
+    final size = text.bodySmall?.copyWith(color: scheme.onSurfaceVariant);
+    final head = c.improved ? '修复前后 · 有改善' : '修复前后 · 已达标';
+    String secs(double v) => '${v.toStringAsFixed(2)} 秒';
+    String fast(bool v) => v ? '已前置' : '未前置';
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(Insets.gap),
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerHighest.withValues(alpha: 0.5),
+        borderRadius: BorderRadius.circular(Insets.gap),
+        border: Border.all(color: scheme.outlineVariant),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(
+                Icons.compare_arrows_rounded,
+                size: Insets.iconSmall,
+                color: c.improved ? scheme.primary : scheme.onSurfaceVariant,
+              ),
+              const SizedBox(width: 6),
+              Text(
+                head,
+                style: text.labelMedium?.copyWith(
+                  color: c.improved ? scheme.primary : scheme.onSurfaceVariant,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            '最大交错 ${formatBytes(c.interleaveBytesBefore)} → '
+            '${formatBytes(c.interleaveBytesAfter)}',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: size,
+          ),
+          Text(
+            '时间错位 ${secs(c.secondsBefore)} → ${secs(c.secondsAfter)}',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: size,
+          ),
+          Text(
+            'faststart ${fast(c.faststartBefore)} → ${fast(c.faststartAfter)}',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: size,
+          ),
+          Text(
+            '轨道 ${c.tracksBefore} → ${c.tracksAfter}'
+            '${c.tracksKept ? '（一致）' : '（有轨道丢失！）'} · '
+            '样本 ${c.samplesBefore} → ${c.samplesAfter}'
+            '${c.samplesKept ? '' : '（有丢失！）'}',
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: c.tracksKept && c.samplesKept
+                ? size
+                : size?.copyWith(color: scheme.error),
+          ),
+        ],
       ),
     );
   }

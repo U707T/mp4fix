@@ -445,6 +445,57 @@ class NoticeStrip extends StatelessWidget {
   );
 }
 
+/// 最近一次操作结果（B1）：三个功能页共用的**只读**展示。
+///
+/// 事故：`lastNotice` 只在当前页顶部（本地 / 文件夹页），WebDAV 页另有一套
+/// 页面内 `_status`；切页或页面重建后，用户看不到上一轮到底成功还是失败。
+/// 这里统一渲染 [LastRunSummary]（带结果分类、失败原因与时间），并且不可关闭 ——
+/// 它表达的是「已经发生的事实」，不同于可关闭的一次性提示。
+class LastResultBar extends StatelessWidget {
+  const LastResultBar({super.key, required this.result});
+
+  final LastRunSummary result;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final (icon, tone) = switch (result.outcome) {
+      LastRunOutcome.success => (Icons.check_circle_outline_rounded, StatusTone.good),
+      LastRunOutcome.partial => (Icons.error_outline_rounded, StatusTone.warn),
+      LastRunOutcome.failed => (Icons.error_rounded, StatusTone.bad),
+      LastRunOutcome.cancelled => (Icons.stop_circle_outlined, StatusTone.warn),
+      LastRunOutcome.info => (Icons.info_outline_rounded, StatusTone.neutral),
+    };
+    final reason = result.failureReason;
+    final text = [
+      result.text,
+      if (reason != null && reason.isNotEmpty && !result.text.contains(reason))
+        '首个原因：$reason',
+    ].join('；');
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(
+        Insets.page,
+        Insets.gap,
+        Insets.page,
+        0,
+      ),
+      child: StatusStrip(
+        icon: icon,
+        tone: tone,
+        text: '${result.sourceLabel} · ${result.outcome.label} · '
+            '${result.whenText(DateTime.now())}：$text',
+        trailing: Icon(
+          result.outcome == LastRunOutcome.success
+              ? Icons.history_rounded
+              : Icons.history_toggle_off_rounded,
+          size: Insets.iconSmall,
+          color: scheme.outline,
+        ),
+      ),
+    );
+  }
+}
+
 /// 空状态（统一图标 / 文案 / 间距）。
 class EmptyHint extends StatelessWidget {
   const EmptyHint({

@@ -102,6 +102,15 @@ class WebDavScanner {
   /// 「撞上限必须明确提示」保持一致。
   String? truncationNotice;
 
+  /// 被按名字跳过的系统目录数（`@eaDir` / `#recycle` / `.trash` 等）。
+  ///
+  /// 扫描结束时回给界面一句「跳过 N 个系统目录」，用户看到目录数比文件数多
+  /// 很多时才有解释（B5：扫描过程可见性）。
+  int skippedDirs = 0;
+
+  /// 已经列举完成的目录数（含读取失败的目录；供界面显示扫描进度）。
+  int scannedDirs = 0;
+
   /// 降级下载的临时文件序号。
   ///
   /// 并行扫描时会有多个文件同时走「整档下载」回退；只按时间戳命名在
@@ -161,6 +170,7 @@ class WebDavScanner {
       try {
         entries = await client.list(dirUrl);
       } catch (e) {
+        scannedDirs++;
         if (cancelled()) return;
         final name = relPath.isNotEmpty ? relPath.split('/').last : '';
         report(ScanItem(
@@ -173,6 +183,7 @@ class WebDavScanner {
         ));
         return;
       }
+      scannedDirs++;
 
       var filesHere = 0;
       for (final entry in entries) {
@@ -182,7 +193,10 @@ class WebDavScanner {
               dirUrl.replaceAll(RegExp(r'/+$'), '')) {
             continue; // 目录自身
           }
-          if (_skipDirs.contains(entry.name.toLowerCase())) continue;
+          if (_skipDirs.contains(entry.name.toLowerCase())) {
+            skippedDirs++;
+            continue;
+          }
           final childRel =
               relPath.isEmpty ? entry.name : '$relPath/${entry.name}';
           // 子目录一发现就投递（TaskPool 只入队，不阻塞当前遍历）

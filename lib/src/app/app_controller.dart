@@ -59,6 +59,42 @@ class AppController extends ChangeNotifier {
   /// 到底修好了多少、哪些没修、为什么没修。
   String? lastNotice;
 
+  /// 最近一次完整操作的结果（B1）：三页共用的只读展示 + 导航栏状态点。
+  ///
+  /// 与 [lastNotice] 的区别：本对象带**时间**与**结果分类**，只在一轮扫描 /
+  /// 检测 / 批量修复真正结束时更新；切换页面、页面重建后仍然可见。
+  LastRunSummary? lastRun;
+
+  /// 判定阈值改过之后、还没重新扫描时的轻提示（B3）。
+  ///
+  /// 只对「阈值」提示：`includeOptimizable` / 命名规则在下一轮修复开始时就会
+  /// 按新值生效，不需要重新检测；阈值决定的是**已经躺在列表里的判定结果**，
+  /// 不重扫就一直是旧阈值算出来的，用户容易以为已经生效。
+  /// 只提示一次：用户关掉、或开始新一轮扫描 / 检测时清除。
+  String? settingsRescanHint;
+
+  /// WebDAV 扫描的实时进度（B5）：已列举目录 / 已发现视频 / 失败数。
+  ///
+  /// 之前 `webdav_scanner` 的 `onDirectory` 回调 UI 完全没用，几万个目录的
+  /// 扫描只有一句「扫描中…」，用户不知道是卡住了还是在走。
+  int scanDirs = 0;
+  int scanFiles = 0;
+  int scanFailed = 0;
+
+  /// 是否正在「列举目录 + 检测文件」阶段（B5 进度条只在扫描阶段显示，
+  /// 后面的修复阶段用批量进度条）。
+  bool webDavScanRunning = false;
+
+  /// 被按名字跳过的系统目录数（扫描结束后由 scanner 回报，附在结果提示里）。
+  int scanSkippedDirs = 0;
+
+  /// 用户关掉「判定规则已改」的轻提示。
+  void dismissSettingsRescanHint() {
+    if (settingsRescanHint == null) return;
+    settingsRescanHint = null;
+    notifyListeners();
+  }
+
   /// 批量进度（界面顶部的总进度条用）。
   int batchDone = 0;
   int batchTotal = 0;
@@ -508,9 +544,26 @@ class AppController extends ChangeNotifier {
   }
 
   void updateSettings(void Function(AppSettings s) mutate) {
+    final oldThresholdMb = settings.thresholdMb;
+    final oldThresholdSeconds = settings.thresholdSeconds;
     mutate(settings);
+    // B3：阈值决定的是列表里**已经算好**的判定结果。改了阈值不重新扫描，
+    // 列表还是旧阈值算的，必须明确告诉用户「需要重新扫描」，否则用户会以为
+    // 改动已经对现有任务生效（报告里点名的误解）。
+    if ((settings.thresholdMb != oldThresholdMb ||
+            settings.thresholdSeconds != oldThresholdSeconds) &&
+        jobs.isNotEmpty) {
+      settingsRescanHint = '判定阈值已改为 ${settings.thresholdMb} MB / '
+          '${settings.thresholdSeconds.toStringAsFixed(1)} 秒：'
+          '当前列表仍是旧阈值的结果，重新扫描后生效。';
+    }
     notifyListeners();
     _scheduleSettingsSave();
+  }
+
+  /// 新一轮扫描 / 检测开始时清掉「需要重新扫描」提示（它只针对旧一轮结果）。
+  void _clearSettingsRescanHint() {
+    settingsRescanHint = null;
   }
 
   Timer? _settingsTimer;
@@ -754,6 +807,185 @@ class AppController extends ChangeNotifier {
         JobSource.folder => '文件夹批量',
         JobSource.webdav => 'WebDAV',
       };
+
+  /// 记录一轮操作的最终结果（B1）：切页 / 重建后仍能看到上一轮做了什么。
+  ///
+  /// [text] 显式传入时用于展示（扫描汇总 / 修复汇总的措辞不同）；不传则用
+  /// [_summaryLine] 兜底。结果分类按任务真实终态算，不按"函数有没有抛异常"算。
+  void _recordRunResult(
+    JobSource source,
+    Iterable<FixJob> jobs, {
+    String? text,
+  }) {
+    final list = jobs.toList(growable: false);
+    final t = _tally(list);
+    final problem = list.where((j) => j.status.problematic).length;
+    final done = t.ok + t.skipped;
+    final LastRunOutcome outcome;
+    if (t.cancelled > 0) {
+      outcome = LastRunOutcome.cancelled;
+    } else if (problem > 0) {
+      outcome = done > 0 ? LastRunOutcome.partial : LastRunOutcome.failed;
+    } else if (list.isEmpty) {
+      outcome = LastRunOutcome.info;
+    } else {
+      outcome = LastRunOutcome.success;
+    }
+    String? reason;
+    if (problem > 0) {
+      final first = list.firstWhere((j) => j.status.problematic);
+      final msg = first.message.trim();
+      reason = clampUiText(msg.isEmpty ? first.name : '${first.name} — $msg');
+    }
+    final line = text?.trim();
+    lastRun = LastRunSummary(
+      source: source,
+      outcome: outcome,
+      text: (line == null || line.isEmpty) ? _summaryLine(list) : line,
+      failureReason: reason,
+      at: DateTime.now(),
+    );
+  }
+
+  // ---------------------------------------------------------------- 任务产物定位
+
+  /// 任务产物的「完整位置」：桌面是绝对路径，SAF / 下载目录是相对名，
+  /// 上传副本是完整远端 URL。
+  ///
+  /// 直接读 ledger（不受「跳过已修复」开关影响）：产物是这一轮真的落位了，
+  /// 用户想打开 / 复制时不该因为复用了旧记录就找不到位置。
+  String? jobOutputReference(FixJob job) {
+    final out = job.outputPath;
+    final record = ledger.lookup(_jobLedgerKey(job));
+    if (record != null) {
+      if (record.kind == 'remote') {
+        // 只有上传副本模式下的产物才是远端副本；本地任务即便撞上同指纹的老记录
+        // 也不该被当成远端产物。
+        if (job.source == JobSource.webdav && record.ref.contains('://')) {
+          return record.ref;
+        }
+      } else if (record.kind == 'dir' && record.ref.isNotEmpty) {
+        return '${record.ref}${Platform.pathSeparator}${record.out}';
+      } else if (record.out.isNotEmpty) {
+        return record.out;
+      }
+    }
+    return out;
+  }
+
+  /// 桌面：在文件管理器里定位某条任务的产物。
+  ///
+  /// 产物已被移走 / 删除时退回「打开输出文件夹」。Android 没有统一的「定位
+  /// 文件」入口，由任务行的「复制路径」按钮代替，这里返回 false。
+  Future<bool> revealJobOutput(FixJob job) async {
+    if (AndroidPlatform.isSupported) return false;
+    final ref = jobOutputReference(job);
+    if (ref != null && !ref.contains('://') && File(ref).existsSync()) {
+      try {
+        final path = ref.replaceAll('/', r'\');
+        if (Platform.isWindows) {
+          await Process.start(
+            'explorer.exe',
+            ['/select,$path'],
+            mode: ProcessStartMode.detached,
+          );
+        } else if (Platform.isMacOS) {
+          await Process.start('open', ['-R', ref],
+              mode: ProcessStartMode.detached);
+        } else {
+          await Process.start(
+            'xdg-open',
+            [File(ref).parent.path],
+            mode: ProcessStartMode.detached,
+          );
+        }
+        return true;
+      } catch (e) {
+        lastNotice = describeError(e);
+        notifyListeners();
+        return false;
+      }
+    }
+    await openOutputLocation();
+    return false;
+  }
+
+  // ---------------------------------------------------------------- 批处理预演（A2）
+
+  /// 预演一批修复的计划：修哪些、落到哪、预计占多少磁盘。**不写任何文件、
+  /// 不进 `fixJobs`、不改任务状态**。
+  ///
+  /// 命名复用执行时同一套 `OutputNameAllocator`（含修复记录里已有的归属），
+  /// 所以「重名会自动加序号」这一点在预演里就能看到。结果仍以执行时为准：
+  /// 权限、磁盘满、修复记录变化都可能让实际落点 / 体积偏离计划（界面会标注
+  /// 「预演非保证」）。
+  Future<FixPlan> previewFixPlan(
+    JobSource source, {
+    bool processAll = false,
+  }) async {
+    final targets = jobsOf(source)
+        .where(
+          (j) => shouldBatchFix(
+            j.status,
+            includeOptimizable: settings.includeOptimizable,
+            processAll: processAll,
+          ),
+        )
+        .toList(growable: false);
+    final items = <FixPlanItem>[];
+    var total = 0;
+    int estimate(FixJob j) =>
+        j.report?.fileSize ?? (j.size > 0 ? j.size : 0);
+
+    if (source == JobSource.webdav && webDavUploadCopies) {
+      for (final j in targets) {
+        final bytes = estimate(j);
+        total += bytes;
+        items.add(
+          FixPlanItem(
+            sourceName: j.displayPath,
+            targetName: _webDavCopyName(j),
+            estimatedBytes: bytes,
+          ),
+        );
+      }
+      return FixPlan(
+        source: source,
+        outputDescription: '服务器副本（原文件不动）',
+        items: items,
+        totalEstimatedBytes: total,
+        uploadCopies: true,
+      );
+    }
+
+    final output = source == JobSource.folder
+        ? await folderOutputTarget()
+        : await outputTarget();
+    final names = OutputNameAllocator(reserved: _reservedOutputNames(output));
+    for (final j in targets) {
+      final name = names.allocate(
+        j.relDir,
+        _outputName(j),
+        sourceKey: _jobLedgerKey(j),
+      );
+      final bytes = estimate(j);
+      total += bytes;
+      items.add(
+        FixPlanItem(
+          sourceName: j.displayPath,
+          targetName: _relativeOut(j.relDir, name),
+          estimatedBytes: bytes,
+        ),
+      );
+    }
+    return FixPlan(
+      source: source,
+      outputDescription: output.describe,
+      items: items,
+      totalEstimatedBytes: total,
+      uploadCopies: false,
+    );
+  }
 
   /// 删除临时文件（尽力而为）。
   ///
@@ -1379,6 +1611,7 @@ class AppController extends ChangeNotifier {
 
   Future<void> _inspectLocalJobs(List<FixJob> targets) async {
     if (targets.isEmpty) return;
+    _clearSettingsRescanHint();
     _setRunning(targets.first.source);
     _setBatch(targets.length);
     var completed = 0;
@@ -1409,6 +1642,12 @@ class AppController extends ChangeNotifier {
       batchTotal = 0;
       currentJobName = null;
       activeJobCount = 0;
+      // B1：检测也是一轮完整操作，切页 / 重建后仍应能看到结果。
+      _recordRunResult(
+        targets.first.source,
+        targets,
+        text: _scanSummary(targets),
+      );
       notifyListeners();
     }
   }
@@ -1603,6 +1842,7 @@ class AppController extends ChangeNotifier {
   Future<void> scanFolder({bool fixAfterScan = false}) async {
     if (running) return;
     lastNotice = null;
+    _clearSettingsRescanHint();
     // 先校验输入，再清空：没选文件夹就点「扫描」时，不能把上一轮的结果清掉
     // （以前是先 clearJobs 再抛「请先选择输入文件夹」，用户只是点错一下，
     // 几百条检测结果就没了）。
@@ -1650,6 +1890,9 @@ class AppController extends ChangeNotifier {
       if (summary.isNotEmpty) lastNotice = summary;
       notifyListeners();
     }
+    // B1：本轮扫描 / 扫描并修复的最终结果（含失败原因与时间）跨页保留。
+    _recordRunResult(JobSource.folder, targets, text: lastNotice);
+    notifyListeners();
   }
 
   /// 「这次扫描到底扫出了什么」的一句话汇总。
@@ -1983,6 +2226,7 @@ class AppController extends ChangeNotifier {
       );
     }
     if (uploadCopies != null) webDavUploadCopies = uploadCopies;
+    _clearSettingsRescanHint();
     // ★ 重新扫描前清掉上一轮的 WebDAV 任务。
     //   v2.7.0 修过「文件夹重复扫描把列表翻倍」，但**同样的问题在 WebDAV 这侧
     //   一直没修**：同一个目录点两次「仅扫描」，条目变两倍，「扫描并修复」会把
@@ -1992,6 +2236,11 @@ class AppController extends ChangeNotifier {
     final client = _webDavClient();
     if (jobsOf(JobSource.webdav).isNotEmpty) clearJobs(JobSource.webdav);
     _setRunning(JobSource.webdav);
+    // B5：扫描过程的实时计数（目录 / 文件 / 失败），完成后再补「跳过系统目录」。
+    scanDirs = 0;
+    scanFiles = 0;
+    scanFailed = 0;
+    scanSkippedDirs = 0;
     String? truncation;
     var dirErrors = 0;
     String? firstDirError;
@@ -2006,14 +2255,23 @@ class AppController extends ChangeNotifier {
         // 目录列举比文件检测更轻：上限 3 路（低内存设备跟着降到 2）
         dirConcurrency: scanParallelism < 3 ? scanParallelism : 3,
       );
+      webDavScanRunning = true;
       await scanner.scan(
         client.root,
         tempDir: cache,
+        // B5：以前这个回调 UI 完全没用 —— 几万个目录的扫描只有一句「扫描中…」。
+        // 这里只累加计数，真正的界面刷新走 10 次/秒的节流。
+        onDirectory: (path, filesHere) {
+          scanDirs++;
+          _notifyThrottled();
+        },
         onFile: (item) {
           // 目录列举失败不是视频：只进提示条，不要伪装成一条「读取失败」的任务
           if (item.isDirectoryError) {
             dirErrors++;
+            scanFailed++;
             firstDirError ??= item.error;
+            _notifyThrottled();
             return;
           }
           final job = _newJob(
@@ -2034,7 +2292,9 @@ class AppController extends ChangeNotifier {
           } else {
             job.status = JobStatus.error;
             job.message = item.error ?? '检测失败';
+            scanFailed++;
           }
+          scanFiles++;
           _webDavItems[job.id] = item;
           currentJobName = item.name;
           // 扫描时文件是一个一个回报的：并行后完成顺序不定，重建节流到 10 次/秒
@@ -2043,7 +2303,9 @@ class AppController extends ChangeNotifier {
         isCancelled: () => _cancelRequested,
       );
       truncation = scanner.truncationNotice;
+      scanSkippedDirs = scanner.skippedDirs;
     } finally {
+      webDavScanRunning = false;
       client.close();
       _setRunning(null);
     }
@@ -2055,6 +2317,7 @@ class AppController extends ChangeNotifier {
       ?truncation,
       if (dirErrors > 0)
         '$dirErrors 个目录读取失败${firstDirError == null ? '' : '（首个：$firstDirError）'}',
+      if (scanSkippedDirs > 0) '跳过 $scanSkippedDirs 个系统目录',
     ];
 
     if (fixAfterScan && !_cancelRequested) {
@@ -2071,6 +2334,12 @@ class AppController extends ChangeNotifier {
 
     final jobs = jobsOf(JobSource.webdav);
     final t = _tally(jobs);
+    // B1：WebDAV 页自己的 `_status` 只在当前页有效；这份结果切页后仍在。
+    _recordRunResult(
+      JobSource.webdav,
+      jobs,
+      text: lastNotice ?? _scanSummary(jobs),
+    );
     return (
       scanned: jobs.length,
       ok: t.ok,
@@ -2206,6 +2475,8 @@ class AppController extends ChangeNotifier {
       activeJobCount = 0;
       final summary = _summaryLine(targets);
       if (summary.isNotEmpty) lastNotice = summary;
+      // B1：「修复全部 / 全部处理」不经过 scanWebDav，也要留下最近结果。
+      _recordRunResult(JobSource.webdav, targets, text: summary);
       notifyListeners();
       await flushLedger();
     }
@@ -2283,17 +2554,19 @@ class AppController extends ChangeNotifier {
           // 与本地修复同一条底线：产物必须完整可解析才能落位。
           // 「保存到本地」同样会覆盖同名的旧产物，写坏了就无法恢复。
           // 轨道数对比用扫描阶段解析到的输入轨道数（输出少了轨道 = 丢样本）。
-          final invalid = await validateRepairOutputInIsolate(
+          final check = await validateRepairOutputInIsolate(
             tmp,
             expectedBytes: result.bytesWritten,
             expectedTrackCount: _webDavItems[job.id]?.report?.trackCount ?? 0,
           );
-          if (invalid != null) {
+          if (!check.ok) {
             job.status = JobStatus.failed;
-            job.message = '已中止保存：$invalid（服务器原文件未改动）';
+            job.message = '已中止保存：${check.error}（服务器原文件未改动）';
             job.progress = 0;
             return;
           }
+          // A1：复用这次校验解析出的产物报告，与扫描阶段的输入报告对比。
+          _attachComparison(job, check.report);
           try {
             final saved = await output.save(
               tmp,
@@ -2333,6 +2606,8 @@ class AppController extends ChangeNotifier {
     } else if (result.ok) {
       job.status = uploaded ? JobStatus.uploaded : JobStatus.saved;
       job.outputPath = result.remoteName ?? job.outputPath;
+      // A1：直接复用上传前那次产物校验的报告，不再额外解析一遍。
+      _attachComparison(job, result.outputReport);
       job.message = uploaded
           ? '已上传副本：${result.remoteName}（原文件未改动）'
           : job.message;
@@ -2340,6 +2615,16 @@ class AppController extends ChangeNotifier {
       job.status = JobStatus.failed;
       job.message = '失败：${result.message}';
     }
+  }
+
+  /// 把「产物解析报告」与检测阶段的报告合成对比卡（A1）。
+  ///
+  /// 输入报告来自扫描 / 检测阶段（`job.report`）；拿不到输入报告（例如
+  /// 强制修复一条没有检测结果的任务）时不做对比，绝不为此多解析一次原文件。
+  void _attachComparison(FixJob job, InspectReport? outputReport) {
+    final before = job.report;
+    if (before == null || outputReport == null) return;
+    job.comparison = FixComparison.of(before, outputReport);
   }
 
   // ---------------------------------------------------------------- 批量修复
@@ -2445,6 +2730,8 @@ class AppController extends ChangeNotifier {
       // 结束时给一句汇总（成功 / 跳过 / 失败 + 首个失败原因）
       final summary = _summaryLine(targets);
       if (summary.isNotEmpty) lastNotice = summary;
+      // B1：本轮修复的最终结果跨页保留（带时间与失败原因）。
+      _recordRunResult(source, targets, text: summary);
       notifyListeners();
       await flushLedger();
     }
@@ -2523,16 +2810,18 @@ class AppController extends ChangeNotifier {
         //   覆盖是**不可逆**的 —— 就地覆盖模式下写坏了，用户的原片就没了。
         //   校验要读并解析 moov：放到后台 Isolate，避免并行修复时
         //   每个产物都在 UI 线程上卡一下（大 moov 可达上百毫秒）。
-        final invalid = await validateRepairOutputInIsolate(
+        final check = await validateRepairOutputInIsolate(
           tmp,
           expectedBytes: task.outputBytes,
           // 引擎解析到的轨道数：输出少一条轨道 = 有样本被丢弃，绝不能落位。
           expectedTrackCount: task.stats?.trackCount ?? 0,
         );
-        if (invalid != null) {
+        if (!check.ok) {
           job.status = JobStatus.failed;
-          job.message = '已中止覆盖：$invalid（原文件未改动）';
+          job.message = '已中止覆盖：${check.error}（原文件未改动）';
         } else {
+          // A1：校验时已经解析过产物了，直接把报告存进任务做「修复前后对比」。
+          _attachComparison(job, check.report);
           final saved = await output.save(tmp, outName, subDir: subDir);
           job.outputPath = saved;
           job.status = JobStatus.saved;

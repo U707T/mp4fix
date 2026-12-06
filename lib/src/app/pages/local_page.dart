@@ -94,6 +94,13 @@ class _LocalPageState extends State<LocalPage> {
               ),
             ],
           ),
+          if (controller.lastRun != null)
+            LastResultBar(result: controller.lastRun!),
+          if (controller.settingsRescanHint != null)
+            NoticeStrip(
+              text: controller.settingsRescanHint!,
+              onClose: controller.dismissSettingsRescanHint,
+            ),
           ActionBar(
             actions: [
               FilledButton.tonalIcon(
@@ -114,6 +121,22 @@ class _LocalPageState extends State<LocalPage> {
                 icon: const Icon(Icons.auto_fix_high_rounded),
                 label: const Text('添加并修复'),
               ),
+              // A2：批处理预演（只报告，不写文件）
+              if (fixable > 0)
+                TextButton.icon(
+                  onPressed: canRun
+                      ? () => guardUi(
+                          context,
+                          () => showFixPlanDialog(
+                            context,
+                            controller,
+                            JobSource.local,
+                          ),
+                        )
+                      : null,
+                  icon: const Icon(Icons.playlist_add_check_rounded, size: 18),
+                  label: const Text('预演'),
+                ),
               if (!busy && all.isNotEmpty)
                 TextButton(
                   onPressed: () => _clearWithUndo(context, controller),
@@ -143,7 +166,8 @@ class _LocalPageState extends State<LocalPage> {
                 ? () => runProcessAll(context, controller, JobSource.local)
                 : null,
           ),
-          if (controller.lastNotice != null)
+          if (controller.lastNotice != null &&
+              controller.lastNotice != controller.lastRun?.text)
             Padding(
               padding: const EdgeInsets.fromLTRB(
                 Insets.page,

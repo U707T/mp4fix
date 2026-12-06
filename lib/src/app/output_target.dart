@@ -9,6 +9,8 @@ import 'models.dart';
 export 'repair_validation.dart'
     show
         OutputValidationException,
+        RepairOutputCheck,
+        checkRepairOutput,
         validateRepairOutput,
         validateRepairOutputInIsolate;
 

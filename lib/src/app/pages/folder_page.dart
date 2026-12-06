@@ -197,6 +197,13 @@ class _FolderPageState extends State<FolderPage> {
             ),
           ],
         ),
+        if (controller.lastRun != null)
+          LastResultBar(result: controller.lastRun!),
+        if (controller.settingsRescanHint != null)
+          NoticeStrip(
+            text: controller.settingsRescanHint!,
+            onClose: controller.dismissSettingsRescanHint,
+          ),
         ActionBar(
           actions: [
             FilledButton.tonalIcon(
@@ -219,6 +226,22 @@ class _FolderPageState extends State<FolderPage> {
               icon: const Icon(Icons.build_rounded),
               label: const Text('扫描并修复'),
             ),
+            // A2：批处理预演（只报告，不写文件；就地覆盖前先看清影响面）
+            if (fixable > 0)
+              TextButton.icon(
+                onPressed: canRun
+                    ? () => guardUi(
+                        context,
+                        () => showFixPlanDialog(
+                          context,
+                          controller,
+                          JobSource.folder,
+                        ),
+                      )
+                    : null,
+                icon: const Icon(Icons.playlist_add_check_rounded, size: 18),
+                label: const Text('预演'),
+              ),
             if (!busy && all.isNotEmpty)
               TextButton(
                 onPressed: () => _clearWithUndo(context, controller),
@@ -245,7 +268,8 @@ class _FolderPageState extends State<FolderPage> {
               ? () => runProcessAll(context, controller, JobSource.folder)
               : null,
         ),
-        if (controller.lastNotice != null)
+        if (controller.lastNotice != null &&
+            controller.lastNotice != controller.lastRun?.text)
           Padding(
             padding: const EdgeInsets.fromLTRB(
               Insets.page,

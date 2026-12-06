@@ -58,6 +58,7 @@ class _HomeShellState extends State<HomeShell> {
 
     // 当前正在跑的那个来源（用于在对应标签上打点提示）
     final runningSource = controller.runningSource;
+    final lastRun = controller.lastRun;
 
     Widget shell = Scaffold(
       body: IndexedStack(index: _index, children: _pages),
@@ -116,9 +117,9 @@ class _HomeShellState extends State<HomeShell> {
             selectedIndex: _index,
             onDestinationSelected: (i) => setState(() => _index = i),
             destinations: [
-              _destination(Icons.video_file_rounded, '本地文件', 0, runningSource),
-              _destination(Icons.folder_copy_rounded, '文件夹', 1, runningSource),
-              _destination(Icons.cloud_rounded, 'WebDAV', 2, runningSource),
+              _destination(Icons.video_file_rounded, '本地文件', 0, runningSource, lastRun),
+              _destination(Icons.folder_copy_rounded, '文件夹', 1, runningSource, lastRun),
+              _destination(Icons.cloud_rounded, 'WebDAV', 2, runningSource, lastRun),
               const NavigationDestination(
                 icon: Icon(Icons.settings_rounded),
                 label: '设置',
@@ -194,10 +195,31 @@ class _HomeShellState extends State<HomeShell> {
     String label,
     int index,
     JobSource? runningSource,
+    LastRunSummary? lastRun,
   ) {
     final busy = runningSource != null && _indexOf(runningSource) == index;
+    final scheme = Theme.of(context).colorScheme;
+    // B1：最近一轮结果落在哪个入口，就在对应标签上留一个状态点 ——
+    // 已经切到别的页面时，用户也能一眼看出「刚才那轮是成功还是失败」。
+    final showRunDot =
+        !busy && lastRun != null && _indexOf(lastRun.source) == index;
+    final dotColor = switch (lastRun?.outcome) {
+      LastRunOutcome.success => scheme.primary,
+      LastRunOutcome.partial => scheme.tertiary,
+      LastRunOutcome.failed => scheme.error,
+      _ => scheme.outline,
+    };
+    Widget decorate(Widget child) {
+      if (!showRunDot) return child;
+      return Badge(
+        smallSize: 9,
+        backgroundColor: dotColor,
+        child: child,
+      );
+    }
+
     return NavigationDestination(
-      icon: Icon(icon),
+      icon: decorate(Icon(icon)),
       selectedIcon: busy
           ? Badge(
               label: const SizedBox(
@@ -207,7 +229,7 @@ class _HomeShellState extends State<HomeShell> {
               ),
               child: Icon(icon),
             )
-          : Icon(icon),
+          : decorate(Icon(icon)),
       label: label,
     );
   }

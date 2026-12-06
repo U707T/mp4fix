@@ -297,6 +297,13 @@ class _WebDavPageState extends State<WebDavPage> {
             ),
           ],
         ),
+        if (controller.lastRun != null)
+          LastResultBar(result: controller.lastRun!),
+        if (controller.settingsRescanHint != null)
+          NoticeStrip(
+            text: controller.settingsRescanHint!,
+            onClose: controller.dismissSettingsRescanHint,
+          ),
         SectionCard(
           title: '操作',
           icon: Icons.play_circle_outline_rounded,
@@ -411,6 +418,24 @@ class _WebDavPageState extends State<WebDavPage> {
                   icon: const Icon(Icons.travel_explore_rounded),
                   label: const Text('仅扫描'),
                 ),
+                // A2：批处理预演（只报告；上传副本模式下列出远端副本名）
+                if (fixable > 0)
+                  TextButton.icon(
+                    onPressed: canRun
+                        ? () => _guard(
+                              () => showFixPlanDialog(
+                                context,
+                                controller,
+                                JobSource.webdav,
+                              ),
+                            )
+                        : null,
+                    icon: const Icon(
+                      Icons.playlist_add_check_rounded,
+                      size: 18,
+                    ),
+                    label: const Text('预演'),
+                  ),
                 if (!busy && all.isNotEmpty)
                   TextButton(
                     onPressed: () {
@@ -431,6 +456,17 @@ class _WebDavPageState extends State<WebDavPage> {
                   ),
               ],
             ),
+            if (controller.webDavScanRunning) ...[
+              const SizedBox(height: Insets.gap),
+              // B5：扫描过程可见性（以前只有一个「扫描中…」，扫几万个目录时
+              // 用户不知道是在走还是卡住了）。
+              StatusStrip(
+                icon: Icons.sync_rounded,
+                text: '正在扫描：已列举 ${controller.scanDirs} 个目录 · '
+                    '发现 ${controller.scanFiles} 个视频'
+                    '${controller.scanFailed > 0 ? ' · ${controller.scanFailed} 个失败' : ''}',
+              ),
+            ],
             if (_status.isNotEmpty) ...[
               const SizedBox(height: Insets.gap),
               StatusStrip(
