@@ -19,6 +19,20 @@ import '../common/parallel.dart';
 import 'repair_ledger.dart';
 import 'settings_store.dart';
 
+/// WebDAV 扫描（含可选修复）的结果计数。
+///
+/// 页面据此显示真实状态：以前只判断 `await scanWebDav()` 有没有抛异常，
+/// 取消或整批失败时顶部仍显示绿色的「处理完成」。`notice` 承载撞上限、
+/// 目录读取失败、整档下载降级等附加说明。
+typedef WebDavScanResult = ({
+  int scanned,
+  int ok,
+  int skipped,
+  int failed,
+  int cancelled,
+  String? notice,
+});
+
 /// 应用状态：设置 + 任务队列 + 三个功能入口的流程编排。
 class AppController extends ChangeNotifier {
   AppSettings settings = AppSettings();
@@ -803,12 +817,24 @@ class AppController extends ChangeNotifier {
           path: job.sourceUri ?? job.localPath ?? job.displayPath,
         );
 
-  /// 取出与当前设置匹配的记录（复用开关 / 命名规则 / 指纹都要对得上）。
-  RepairRecord? _recordFor(FixJob job) {
+  /// 取出与当前设置匹配的记录（复用开关 / 命名规则 / 输出模式 / 指纹都要对得上）。
+  ///
+  /// [webDavUpload] 是 WebDAV 任务当前选择的输出模式：true = 上传副本，
+  /// false = 保存到本地。远端副本记录（`kind == 'remote'`）只能在「上传副本」
+  /// 模式下复用，反之亦然 —— 否则从「上传副本」切到「保存到本地」后，旧记录
+  /// 仍会被命中，当前模式下缺的那份产物就不会补做。本地 / 文件夹任务
+  /// （[webDavUpload] 为 null）永远不复用远端副本记录。
+  RepairRecord? _recordFor(FixJob job, {bool? webDavUpload}) {
     if (!settings.reuseRepairs) return null;
     final record = ledger.lookup(_jobLedgerKey(job));
     if (record == null) return null;
     if (record.rule != settings.nameRuleId) return null;
+    final isRemote = record.kind == 'remote';
+    if (webDavUpload != null) {
+      if (webDavUpload != isRemote) return null;
+    } else if (isRemote) {
+      return null;
+    }
     return record;
   }
 
@@ -821,12 +847,12 @@ class AppController extends ChangeNotifier {
   }
 
   /// 同步版复用检查（扫描回调里用）：只处理能同步确认的记录
-  /// （远端副本 / 桌面目录）；Android SAF 与下载目录需要异步查询。
-  bool _tryReuseSync(FixJob job) {
-    final record = _recordFor(job);
+  /// （桌面目录）；远端副本 / Android SAF / 下载目录需要异步查询，交给
+  /// [_tryReuse]（WebDAV 远端副本见扫描结束后的 [_verifyRemoteReuse]）。
+  bool _tryReuseSync(FixJob job, {bool? webDavUpload}) {
+    final record = _recordFor(job, webDavUpload: webDavUpload);
     if (record == null) return false;
     final exists = switch (record.kind) {
-      'remote' => true,
       'dir' => File(
         '${record.ref}${Platform.pathSeparator}${record.out}',
       ).existsSync(),
@@ -836,11 +862,15 @@ class AppController extends ChangeNotifier {
     return _markReused(job, record);
   }
 
-  /// 异步版复用检查（Android 上还会问一句"产物还在吗"）。
-  Future<bool> _tryReuse(FixJob job) async {
-    final record = _recordFor(job);
+  /// 异步版复用检查（Android 上还会问一句"产物还在吗"；远端副本发一次 stat）。
+  Future<bool> _tryReuse(
+    FixJob job, {
+    bool? webDavUpload,
+    WebDavClient? client,
+  }) async {
+    final record = _recordFor(job, webDavUpload: webDavUpload);
     if (record == null) return false;
-    final exists = await _verifyRecord(record);
+    final exists = await _verifyRecord(record, client: client);
     if (!exists) {
       // 产物已经不在了 → 记录失效，重新处理
       ledger.remove(record.key);
@@ -850,10 +880,23 @@ class AppController extends ChangeNotifier {
     return _markReused(job, record);
   }
 
-  Future<bool> _verifyRecord(RepairRecord record) async {
+  /// 校验记录指向的产物是否仍然存在；不存在（或无法确认）就返回 false。
+  Future<bool> _verifyRecord(RepairRecord record, {WebDavClient? client}) async {
     switch (record.kind) {
       case 'remote':
-        return true;
+        // 远端副本必须真的还在服务器上：删掉 / 改名 / 被清理后如果还能命中，
+        // 扫描会显示「已修复」并跳过，用户以为服务器上有一份。
+        final url = _remoteOutputUrl(record, client);
+        if (url == null) return false; // 老记录缺 URL：无法确认，宁可重做
+        final c = client ?? _webDavClient();
+        try {
+          return await c.stat(url) != null;
+        } catch (_) {
+          // 网络 / 认证失败也不能当成「产物在」；下次扫描会再试。
+          return false;
+        } finally {
+          if (client == null) c.close();
+        }
       case 'dir':
         return File(
           '${record.ref}${Platform.pathSeparator}${record.out}',
@@ -864,6 +907,27 @@ class AppController extends ChangeNotifier {
         return AndroidPlatform.existsInDownloads(record.out);
       default:
         return true;
+    }
+  }
+
+  /// 远端副本的完整 URL。
+  ///
+  /// 新记录直接存完整 URL（`ref`）；老记录只存了文件名，用指纹键里的源 URL
+  /// 拼出同级目标 URL（`r|<源 URL>|<大小>`），保证升级后仍能校验。
+  String? _remoteOutputUrl(RepairRecord record, WebDavClient? client) {
+    if (record.ref.contains('://')) return record.ref;
+    final key = record.key;
+    if (!key.startsWith('r|')) return null;
+    final body = key.substring(2);
+    final sep = body.lastIndexOf('|');
+    if (sep <= 0) return null;
+    final sourceUrl = body.substring(0, sep);
+    if (!sourceUrl.contains('://')) return null;
+    final c = client ?? _webDavClient();
+    try {
+      return c.sibling(sourceUrl, record.out);
+    } finally {
+      if (client == null) c.close();
     }
   }
 
@@ -1900,11 +1964,24 @@ class AppController extends ChangeNotifier {
   ///
   /// [uploadCopies] 为空时沿用当前模式 ——「仅扫描」不能把用户刚选的
   /// 「保存到本地」重置回「上传副本」。
-  Future<void> scanWebDav({
+  ///
+  /// 返回本批任务的真实计数（成功 / 跳过 / 失败 / 取消），页面据此显示状态：
+  /// 以前只要 `await` 没抛异常就显示「处理完成」，用户中途「停止」或整批失败
+  /// 也会看到绿色对勾。
+  Future<WebDavScanResult> scanWebDav({
     bool fixAfterScan = false,
     bool? uploadCopies,
   }) async {
-    if (running) return;
+    if (running) {
+      return (
+        scanned: 0,
+        ok: 0,
+        skipped: 0,
+        failed: 0,
+        cancelled: 0,
+        notice: '有任务正在运行，稍后再扫描',
+      );
+    }
     if (uploadCopies != null) webDavUploadCopies = uploadCopies;
     // ★ 重新扫描前清掉上一轮的 WebDAV 任务。
     //   v2.7.0 修过「文件夹重复扫描把列表翻倍」，但**同样的问题在 WebDAV 这侧
@@ -1951,8 +2028,9 @@ class AppController extends ChangeNotifier {
           );
           if (item.report != null) {
             _applyReport(job, item.report!);
-            // 上次已修过（记录在案）→ 标记复用，不再重复下载重排
-            _tryReuseSync(job);
+            // 上次已修过（记录在案）→ 标记复用，不再重复下载重排。
+            // 远端副本记录还需要一次网络校验，放到扫描结束后异步补（回调是同步的）。
+            _tryReuseSync(job, webDavUpload: webDavUploadCopies);
           } else {
             job.status = JobStatus.error;
             job.message = item.error ?? '检测失败';
@@ -1969,18 +2047,70 @@ class AppController extends ChangeNotifier {
       client.close();
       _setRunning(null);
     }
+
+    // 远端副本记录的异步存在性校验（scan 回调里发不了请求）。
+    if (!_cancelRequested) await _verifyRemoteReuse();
+
+    final noticeParts = <String>[
+      ?truncation,
+      if (dirErrors > 0)
+        '$dirErrors 个目录读取失败${firstDirError == null ? '' : '（首个：$firstDirError）'}',
+    ];
+
     if (fixAfterScan && !_cancelRequested) {
       await fixWebDavJobs();
     } else {
       final summary = _scanSummary(jobsOf(JobSource.webdav));
-      // 撞上限的提示优先保留：它比「扫了多少个」更重要
       final parts = <String>[
-        ?truncation,
-        if (dirErrors > 0)
-          '$dirErrors 个目录读取失败${firstDirError == null ? '' : '（首个：$firstDirError）'}',
+        ...noticeParts,
         if (summary.isNotEmpty) summary,
       ];
       if (parts.isNotEmpty) lastNotice = parts.join('；');
+      notifyListeners();
+    }
+
+    final jobs = jobsOf(JobSource.webdav);
+    final t = _tally(jobs);
+    return (
+      scanned: jobs.length,
+      ok: t.ok,
+      skipped: t.skipped,
+      failed: t.failed,
+      cancelled: t.cancelled,
+      notice: noticeParts.isEmpty ? null : noticeParts.join('；'),
+    );
+  }
+
+  /// 扫描结束后补做「远端副本记录」的存在性校验。
+  ///
+  /// 扫描回调（[WebDavScanner.scan] 的 `onFile`）是同步的，发不了 PROPFIND；
+  /// 这里只对「当前是上传副本模式、且命中远端副本记录」的文件各做一次 stat
+  /// （并发受 [scanParallelism] 限制）。产物被删除 / 改名 / 清理后记录自动失效，
+  /// 文件回到「待修复」，而不是被标成「已修复」跳过。
+  Future<void> _verifyRemoteReuse() async {
+    if (!settings.reuseRepairs || !webDavUploadCopies) return;
+    final pending = jobsOf(JobSource.webdav)
+        .where(
+          (j) =>
+              j.status != JobStatus.reused &&
+              _recordFor(j, webDavUpload: true) != null,
+        )
+        .toList(growable: false);
+    if (pending.isEmpty) return;
+    final client = _webDavClient();
+    try {
+      await forEachBounded(
+        pending,
+        scanParallelism,
+        (job, _) async {
+          if (_cancelRequested) return;
+          await _tryReuse(job, webDavUpload: true, client: client);
+        },
+        isCancelled: () => _cancelRequested,
+      );
+    } finally {
+      client.close();
+      await flushLedger();
       notifyListeners();
     }
   }
@@ -2120,7 +2250,8 @@ class AppController extends ChangeNotifier {
           job: job,
           outName: result.remoteName!,
           kind: 'remote',
-          ref: '',
+          // 完整远端 URL：下次扫描复用前要 stat 它确认副本还在。
+          ref: result.remoteUrl ?? '',
           mode: 'WebDAV 上传副本',
         );
       }

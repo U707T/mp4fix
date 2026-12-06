@@ -12,6 +12,7 @@ class FixResult {
     required this.cancelled,
     required this.message,
     this.remoteName,
+    this.remoteUrl,
     this.bytesWritten = 0,
   });
 
@@ -21,6 +22,9 @@ class FixResult {
 
   /// 上传到服务器的新文件名（上传模式成功时）/ 本地保存的文件名（只读模式）。
   final String? remoteName;
+
+  /// 上传成功后的完整远端 URL（复用修复记录时用它做存在性校验）。
+  final String? remoteUrl;
 
   /// 修复产物的字节数（只读模式用来校验本地文件）。
   final int bytesWritten;
@@ -309,6 +313,8 @@ class WebDavFixer {
         cancelled: false,
         message: '已修复',
         remoteName: client.fileNameOf(target),
+        // 记录完整 URL：「复用上次修复结果」前要能 stat 到这个副本。
+        remoteUrl: target,
       );
     } on RepairCancelledException {
       return _cancelledResult();

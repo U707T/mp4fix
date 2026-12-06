@@ -344,15 +344,36 @@ class _WebDavPageState extends State<WebDavPage> {
                               _status = '扫描并修复中…';
                               _statusTone = StatusTone.neutral;
                             });
-                            await controller.scanWebDav(
+                            final r = await controller.scanWebDav(
                               fixAfterScan: true,
                             );
-                            if (mounted) {
-                              setState(() {
-                                _status = '处理完成';
+                            if (!mounted) return;
+                            setState(() {
+                              // 状态必须来自真实结果：中途「停止」或整批失败时，
+                              // 以前只要 await 没抛异常就显示绿色的「处理完成」，
+                              // 与底部失败汇总矛盾（用户可能直接关窗口走人）。
+                              if (r.cancelled > 0) {
+                                _status = '已停止：成功 ${r.ok} · 失败 ${r.failed}';
+                                _statusTone = StatusTone.warn;
+                              } else if (r.failed > 0) {
+                                _status = '完成：${r.failed} 个失败'
+                                    '${r.ok > 0 ? ' · 成功 ${r.ok}' : ''}';
+                                _statusTone = StatusTone.warn;
+                              } else if (r.ok > 0) {
+                                _status = '处理完成：成功 ${r.ok}'
+                                    '${r.skipped > 0 ? ' · 跳过 ${r.skipped}' : ''}';
                                 _statusTone = StatusTone.good;
-                              });
-                            }
+                              } else if (r.skipped > 0) {
+                                _status = '处理完成：跳过 ${r.skipped} 个（都已修复过）';
+                                _statusTone = StatusTone.good;
+                              } else {
+                                _status = '扫描完成：${r.scanned} 个视频，无需修复';
+                                _statusTone = StatusTone.neutral;
+                              }
+                              if (r.notice != null && r.notice!.isNotEmpty) {
+                                _status = '$_status；${r.notice}';
+                              }
+                            });
                           })
                       : null,
                   icon: const Icon(Icons.build_rounded),
@@ -365,13 +386,26 @@ class _WebDavPageState extends State<WebDavPage> {
                               _status = '扫描中…';
                               _statusTone = StatusTone.neutral;
                             });
-                            await controller.scanWebDav(fixAfterScan: false);
-                            if (mounted) {
-                              setState(() {
-                                _status = '扫描完成';
+                            final r = await controller.scanWebDav(
+                              fixAfterScan: false,
+                            );
+                            if (!mounted) return;
+                            setState(() {
+                              if (r.cancelled > 0) {
+                                _status = '已停止（扫描未完成）';
+                                _statusTone = StatusTone.warn;
+                              } else if (r.failed > 0) {
+                                _status = '扫描完成：${r.scanned} 个视频，'
+                                    '${r.failed} 个读取失败';
+                                _statusTone = StatusTone.warn;
+                              } else {
+                                _status = '扫描完成：${r.scanned} 个视频';
                                 _statusTone = StatusTone.good;
-                              });
-                            }
+                              }
+                              if (r.notice != null && r.notice!.isNotEmpty) {
+                                _status = '$_status；${r.notice}';
+                              }
+                            });
                           })
                       : null,
                   icon: const Icon(Icons.travel_explore_rounded),

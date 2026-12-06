@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:mp4fix/src/app/defaults.dart';
+import 'package:mp4fix/src/app/repair_validation.dart';
 import 'package:mp4fix/src/engine/engine.dart';
 import 'package:mp4fix/src/webdav/webdav.dart';
 
@@ -173,17 +174,25 @@ void _repair(File inFile, File outFile) {
     stderr.writeln('输入文件不存在: ${inFile.path}');
     exit(3);
   }
-  // 输入输出是同一个文件时直接拒绝：FileMode.write 会先把文件截断，
+  // 输入输出是同一个文件时直接拒绝：直接写会先把文件截断，
   // 引擎再去读就已经是 0 字节了 —— 用户的原片当场没了。
   if (inFile.absolute.path == outFile.absolute.path) {
     stderr.writeln('输入与输出不能是同一个文件（原文件会被截断）');
     exit(7);
   }
+
+  // GUI 侧的「先写同目录临时件 → 校验 → 原子落位」在这里同样适用：
+  // 直接 FileMode.write 打开目标会在开工瞬间截断已有产物；失败/取消/磁盘满
+  // 还会在目标路径留下半截 mp4，脚本按「文件存在」判断成功时就会误判。
+  final part = File('${outFile.path}.mp4fix-part');
+  File? backup;
   final input = FileSeekableInput(inFile);
-  final sink = FileSyncSink(outFile.openSync(mode: FileMode.write));
+  FileSyncSink? sink;
   final t0 = DateTime.now();
   var lastPct = -1;
   try {
+    outFile.parent.createSync(recursive: true);
+    sink = FileSyncSink(part.openSync(mode: FileMode.write));
     final stats = Mp4Repair.repair(input, sink, onProgress: (p, total) {
       final pct = total > 0 ? (p * 100 ~/ total) : 0;
       if (pct != lastPct) {
@@ -191,7 +200,52 @@ void _repair(File inFile, File outFile) {
         stdout.write('\r进度 $pct%');
       }
     });
+    sink.close();
+    sink = null;
     stdout.writeln();
+
+    // 落位前校验：完整可解析、大小与引擎报告一致、轨道数不少（与 GUI 同一条底线）。
+    final invalid = validateRepairOutput(
+      part,
+      expectedBytes: stats.outputBytes,
+      expectedTrackCount: stats.trackCount,
+    );
+    if (invalid != null) {
+      throw RepairException('产物校验失败：$invalid');
+    }
+
+    // 目标已存在：先让位成 .mp4fix-bak（已有旧备份再 .bak.old-<ts>），
+    // part 转正成功后才删除备份；任何一步失败都把原文件还原回去。
+    if (outFile.existsSync()) {
+      backup = File('${outFile.path}.mp4fix-bak');
+      if (backup.existsSync()) {
+        final old = File(
+          '${backup.path}.old-${DateTime.now().millisecondsSinceEpoch}',
+        );
+        backup.renameSync(old.path);
+      }
+      outFile.renameSync(backup.path);
+    }
+    try {
+      part.renameSync(outFile.path);
+    } catch (e) {
+      if (backup != null && backup.existsSync()) {
+        try {
+          backup.renameSync(outFile.path);
+        } catch (_) {
+          // 尽力而为：至少 .bak 还在，数据没丢
+        }
+      }
+      rethrow;
+    }
+    if (backup != null && backup.existsSync()) {
+      try {
+        backup.deleteSync();
+      } catch (_) {
+        // 删不掉不影响结果：残留可由 GUI 的「恢复残留」识别
+      }
+    }
+
     final ms = DateTime.now().difference(t0).inMilliseconds;
     stdout.writeln(
       '完成: 轨道=${stats.trackCount} 输出块=${stats.outputChunks} '
@@ -202,8 +256,31 @@ void _repair(File inFile, File outFile) {
     stdout.writeln();
     stderr.writeln('失败: $e');
     exitCode = 4;
+    // 先关掉 sink：Windows 上文件被占用时删不掉，半截 part 会留在目录里。
+    try {
+      sink?.close();
+    } catch (_) {}
+    sink = null;
+    // 半截 part 必须删掉：否则脚本会把它当成品，同一路径重跑也可能被误用。
+    try {
+      if (part.existsSync()) part.deleteSync();
+    } catch (_) {
+      // 忽略：删不掉时至少目标路径没有被污染
+    }
+    // 已经把原文件让位成 .bak 但 part 没能转正 → 还原，避免用户以为文件丢了。
+    final bak = backup;
+    if (bak != null && bak.existsSync() && !outFile.existsSync()) {
+      try {
+        bak.renameSync(outFile.path);
+        backup = null;
+      } catch (_) {
+        stderr.writeln('原文件已保留为: ${bak.path}');
+      }
+    }
   } finally {
-    sink.close();
+    try {
+      sink?.close();
+    } catch (_) {}
     input.close();
   }
 }
